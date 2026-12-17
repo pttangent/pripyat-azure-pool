@@ -1,4 +1,18 @@
-# Pripyat Azure Pool v3 — Physics-First Walkable Photorealistic Scene
+# Pripyat Azure Pool — a 2 MB fully-procedural walkable scene
+
+**One single HTML file (2.06 MB, ~1.13 MB gzipped). No model files, no
+texture downloads, no engine assets.** The architecture, materials, water,
+decay, vegetation and effects are generated in code at load time; the
+lighting is CUDA-baked global illumination validated against path-traced
+ground truth from the same geometry. Open `index.html` — or the
+[GitHub Pages build](https://pttangent.github.io/pripyat-azure-pool/) —
+and walk in: WASD / touch, 1/2 switches 1986 ⇄ ruin, G toggles bounce light.
+
+Size budget: ~330 KB of scene code, ~270 KB baked GI, ~370 KB baked
+textures, ~535 KB embedded albedo images (cosmic mosaic + birch — the only
+non-procedural pixels, slated for procedural replacement).
+
+---
 
 > **Iron Rule — Create Causes, Observe Effects ("造因看果")**: Every lighting phenomenon (sunlight pools, irregular water-reflection caustics, birch foliage dapple, volumetric Tyndall shafts, floating dust sparkle, multi-bounce turquoise/warm GI, and architectural weathering) emerges directly from physical light sources, shared 3D geometry, and RTX 5090 CUDA path-tracing — zero sourceless cones, zero projected dapple decals, zero highlights baked into albedo textures.
 
