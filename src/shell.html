@@ -1,0 +1,109 @@
+<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>AZURE POOL v3 / 普里皮亞季蔚藍泳池</title><style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0c1718;color:#eeeae0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif}
+canvas{display:block;width:100%;height:100%;outline:none;touch-action:none}
+.hud{position:fixed;inset:0;pointer-events:none;transition:opacity .25s}
+header{position:absolute;top:22px;left:28px;right:28px;display:flex;justify-content:space-between;align-items:start;text-shadow:0 1px 10px #000a}
+.brand{font-size:10px;letter-spacing:.28em;opacity:.92}.brand strong{display:block;font-size:24px;font-weight:400;letter-spacing:.2em;margin-top:4px}
+.topRight{display:flex;flex-direction:column;align-items:flex-end;gap:6px}
+.edition{font-size:10px;letter-spacing:.16em;text-align:right;line-height:1.7;color:#d8dfd6}
+.coordPill{font:11px ui-monospace,SFMono-Regular,Menlo,monospace;color:#dce8e0;background:#101f20b8;border:1px solid #d5e2d124;backdrop-filter:blur(10px);padding:5px 10px;border-radius:4px;letter-spacing:.04em}
+.bottom{position:absolute;left:28px;bottom:22px;right:28px;display:flex;justify-content:space-between;align-items:end;gap:16px}
+.caption{font-size:11px;letter-spacing:.12em;text-shadow:0 2px 8px #000c;max-width:380px}
+.caption b{display:block;font-size:16px;font-weight:500;letter-spacing:.06em;margin:5px 0}
+.caption span{opacity:.76;line-height:1.6;display:block}
+.controls{display:flex;gap:6px;pointer-events:auto;flex-wrap:wrap;justify-content:flex-end;max-width:780px}
+button{border:1px solid #d5e2d12e;background:#122222c4;backdrop-filter:blur(12px);color:#e2ebe3;padding:9px 13px;font-size:11px;letter-spacing:.06em;border-radius:4px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+button:hover,button:focus-visible{background:#344a45;border-color:#d5e2d166;outline:none}
+button.active{background:#e4e6d8;color:#142b2f;border-color:#e4e6d8;font-weight:500}
+.help{position:absolute;top:92px;right:28px;width:320px;background:#0f1f20ee;border:1px solid #8aa09648;border-radius:6px;padding:18px;pointer-events:auto;font-size:12px;line-height:1.75;display:none;backdrop-filter:blur(14px)}
+.help.open{display:block}.help p{margin:0 0 10px}.help strong{color:#e6d39a;font-weight:500}
+.help label{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #ffffff14;padding:6px 0;cursor:pointer}
+.help input{accent-color:#c2d4b8}
+.metrics{font:10px ui-monospace,SFMono-Regular,Menlo,monospace;color:#bfd1c7;line-height:1.6;margin-top:8px;white-space:pre-line;border-top:1px solid #ffffff14;padding-top:8px}
+.toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%) translateY(8px);background:#102223eb;border:1px solid #b8cec244;border-radius:5px;padding:10px 16px;font-size:12px;color:#edf3ee;pointer-events:none;opacity:0;transition:opacity .2s,transform .2s;max-width:90vw;text-align:center;backdrop-filter:blur(12px);z-index:8}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.pinBox{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(480px,92vw);background:#0f1f20f4;border:1px solid #96b0a655;border-radius:8px;padding:18px;pointer-events:auto;display:none;z-index:12;backdrop-filter:blur(16px)}
+.pinBox.open{display:block}
+.pinBox h3{margin:0 0 8px;font-size:13px;font-weight:500;letter-spacing:.08em;color:#e6d39a}
+.pinBox textarea{width:100%;height:88px;background:#0a1516;border:1px solid #7e968c44;border-radius:4px;color:#e4eee8;padding:8px 10px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
+.pinRow{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
+.crosshair{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px 0 0 -3px;border:1px solid #ffffffb8;border-radius:50%;pointer-events:none;box-shadow:0 0 4px #0008}
+.touchPad{position:fixed;left:22px;bottom:92px;width:116px;height:116px;border-radius:50%;background:#10222370;border:1px solid #d5e2d138;backdrop-filter:blur(8px);pointer-events:auto;touch-action:none;display:none;z-index:6}
+.touchKnob{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;background:#e4e6d8cc;border:1px solid #fff;pointer-events:none;transition:transform .04s linear}
+.touchLookHint{position:fixed;right:22px;bottom:92px;padding:6px 10px;border-radius:4px;background:#10222388;border:1px solid #d5e2d124;font-size:10px;letter-spacing:.08em;color:#d6e2dc;display:none;pointer-events:none}
+body.touch-ui .touchPad,body.touch-ui .touchLookHint{display:block}
+.loading{position:fixed;inset:0;display:grid;place-content:center;background:#0e2023;z-index:20;text-align:center;font-size:11px;letter-spacing:.25em}
+.loading b{font-size:34px;font-weight:300;letter-spacing:.35em;margin-bottom:16px}
+.loading span{color:#acc3b8}.hidden{opacity:0;pointer-events:none}
+.error{color:#eec6ab;max-width:720px;line-height:1.8;padding:40px;letter-spacing:normal;font-family:monospace}
+body.capture .hud,body.capture .crosshair,body.capture .touchPad,body.capture .touchLookHint,body.capture .toast,body.capture .pinBox{display:none!important}
+@media(pointer:coarse){.touchPad,.touchLookHint{display:block}}
+@media(max-width:760px){
+  header{top:14px;left:14px;right:14px}
+  .brand strong{font-size:18px}
+  .caption{display:none}
+  .bottom{left:14px;right:14px;bottom:14px;justify-content:center}
+  .controls{justify-content:center;gap:5px}
+  button{padding:8px 10px;font-size:10px}
+  .help{top:72px;right:14px;left:14px;width:auto}
+}
+</style></head><body>
+<div class="loading" id="loading"><b>AZURE v3</b><span>物理造因 · 光影計算中</span></div>
+<div class="hud" id="hud">
+  <header>
+    <div class="brand">ЛАЗУРНЫЙ · ПРИПЯТЬ<strong>AZURE POOL</strong></div>
+    <div class="topRight">
+      <div class="edition">PHYSICS-FIRST GI / 36 × 20 M</div>
+      <div class="coordPill" id="coordPill">X 0.9 · Y 1.95 · Z 14.6 · WALK</div>
+    </div>
+  </header>
+  <section class="help" id="help">
+    <p><strong>現場漫遊與檢視</strong><br>
+    <strong>WASD / 方向鍵</strong> 行走（Shift 加速，廢墟可走入乾池與南側走廊）<br>
+    <strong>滑鼠拖曳</strong> 環視 · <strong>雙擊 / L</strong> 鎖定準星 FPS 視角 · <strong>Esc</strong> 釋放<br>
+    <strong>觸控</strong>：左下搖桿移動 · 右半滑動環視<br>
+    <strong>1 / 2</strong> 切換 1986 ↔ 廢墟 · <strong>G</strong> 反彈光開關<br>
+    <strong>A / B / C</strong> 錨點機位 · <strong>F</strong> 行走／飛行 (Q/E 升降)<br>
+    <strong>I</strong> 標記準星位置並複製重現連結 · <strong>P</strong> 截圖 · <strong>H</strong> 隱藏介面</p>
+    <label>間接反彈光 (G 鍵)<input id="bounce" type="checkbox" checked></label>
+    <label>3D 幾何接觸陰影 (GTAO)<input id="ao" type="checkbox" checked></label>
+    <label>水面／積水平面反射<input id="reflection" type="checkbox" checked></label>
+    <label>物理水面折射／反射焦散<input id="caustics" type="checkbox" checked></label>
+    <label>陰影圖體積光束<input id="shafts" type="checkbox" checked></label>
+    <div class="metrics" id="metrics">啟動中...</div>
+  </section>
+  <div class="bottom">
+    <div class="caption">
+      <div id="stateYear">01 — 1986 IN USE</div>
+      <b id="stateTitle">尚未消失的未來</b>
+      <span id="stateDesc">WASD 行走 · 滑鼠拖曳環視（雙擊鎖定準星）· I 標記問題位置</span>
+    </div>
+    <nav class="controls">
+      <button class="active" id="useBtn">1 · 1986</button>
+      <button id="ruinBtn">2 · 廢墟</button>
+      <button class="active" id="giBtn">G · 反彈 ON</button>
+      <button id="modeBtn">F · 行走</button>
+      <button id="lockBtn">L · 鎖定視角</button>
+      <button id="anchorBtn">A · 錨點</button>
+      <button id="pinBtn">I · 標記問題</button>
+      <button id="shotBtn">P · 截圖</button>
+      <button id="helpBtn">說明</button>
+    </nav>
+  </div>
+</div>
+<div class="crosshair" id="crosshair"></div>
+<div class="touchPad" id="touchPad"><div class="touchKnob" id="touchKnob"></div></div>
+<div class="touchLookHint" id="touchLookHint">滑動右側環視</div>
+<div class="toast" id="toast"></div>
+<div class="pinBox" id="pinBox">
+  <h3>現場問題座標與重現連結</h3>
+  <textarea id="pinText" readonly></textarea>
+  <div class="pinRow">
+    <button id="pinCopyBtn" class="active">複製內容</button>
+    <button id="pinShotBtn">同時下載截圖</button>
+    <button id="pinCloseBtn">關閉</button>
+  </div>
+</div>
+<script>/*__BUNDLE__*/</script>
+</body></html>
