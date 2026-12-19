@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const esbuild = require('/home/hatch/workspace/threejs-kintsugi/node_modules/esbuild');
+const esbuild = require('esbuild');
 
 (async () => {
   const result = await esbuild.build({
@@ -11,9 +11,6 @@ const esbuild = require('/home/hatch/workspace/threejs-kintsugi/node_modules/esb
     format: 'iife',
     target: 'es2020',
     legalComments: 'none',
-    alias: {
-      three: '/home/hatch/workspace/threejs-kintsugi/node_modules/three/build/three.module.js',
-    },
   });
   const script = result.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
   const html = fs.readFileSync(path.join(__dirname, 'src/shell.html'), 'utf8')

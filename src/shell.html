@@ -13,7 +13,7 @@ header{position:absolute;top:22px;left:28px;right:28px;display:flex;justify-cont
 .caption b{display:block;font-size:16px;font-weight:500;letter-spacing:.06em;margin:5px 0}
 .caption span{opacity:.76;line-height:1.6;display:block}
 .controls{display:flex;gap:6px;pointer-events:auto;flex-wrap:wrap;justify-content:flex-end;max-width:780px}
-button{border:1px solid #d5e2d12e;background:#122222c4;backdrop-filter:blur(12px);color:#e2ebe3;padding:9px 13px;font-size:11px;letter-spacing:.06em;border-radius:4px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+select,button{border:1px solid #d5e2d12e;background:#122222c4;backdrop-filter:blur(12px);color:#e2ebe3;padding:9px 13px;font-size:11px;letter-spacing:.06em;border-radius:4px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
 button:hover,button:focus-visible{background:#344a45;border-color:#d5e2d166;outline:none}
 button.active{background:#e4e6d8;color:#142b2f;border-color:#e4e6d8;font-weight:500}
 .help{position:absolute;top:92px;right:28px;width:320px;background:#0f1f20ee;border:1px solid #8aa09648;border-radius:6px;padding:18px;pointer-events:auto;font-size:12px;line-height:1.75;display:none;backdrop-filter:blur(14px)}
@@ -82,9 +82,11 @@ body.capture .hud,body.capture .crosshair,body.capture .touchPad,body.capture .t
     <nav class="controls">
       <button class="active" id="useBtn">1 · 1986</button>
       <button id="ruinBtn">2 · 廢墟</button>
+      <button id="weatherBtn">R · 陣雨</button>
       <button class="active" id="giBtn">G · 反彈 ON</button>
       <button id="modeBtn">F · 行走</button>
       <button id="lockBtn">L · 鎖定視角</button>
+      <select id="study" aria-label="光照機位"><option value="">光照機位</option></select>
       <button id="anchorBtn">A · 錨點</button>
       <button id="pinBtn">I · 標記問題</button>
       <button id="shotBtn">P · 截圖</button>

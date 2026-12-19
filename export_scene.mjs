@@ -2,15 +2,20 @@
 // Export exact shared architecture.js geometry, materials, lights & cameras into build-v3/baker/scene.bin
 // Guarantees 100.000% geometric identity between RTX 5090 CUDA path tracer and Browser WebGL2!
 
+import {floatColors} from './src/lane_ropes.js';
 import fs from 'fs';
+import {glazing} from './src/transmission.js';
+function glazeHex([r,g,b]){return (r<<16)|(g<<8)|b;}
+import { drainageSource } from './src/drainage.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import * as THREE from '/home/hatch/workspace/threejs-kintsugi/node_modules/three/build/three.module.js';
+import {ceramicConstants,basinGlaze} from './src/ceramic.js';
+import * as THREE from 'three';
 import { SPEC, normalize3 } from './src/spec.js';
 import { buildArchitecture } from './src/architecture.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BAKER_DIR = path.join(__dirname, 'baker');
+const BAKER_DIR = process.env.AZURE_EXPORT_DIR || path.join(__dirname, 'baker');
 fs.mkdirSync(BAKER_DIR, { recursive: true });
 
 // Linear sRGB conversion helper
@@ -30,12 +35,13 @@ const MAT_DEFS = {
   wallPlaster:       { rgb: hexLin(0xd0ddd4), rough: 0.82, metal: 0.0 },
   wallTile:          { rgb: hexLin(0xd6e6e1), rough: 0.16, metal: 0.0 },
   deckTile:          { rgb: hexLin(0xbecbc4), rough: 0.26, metal: 0.0 },
-  poolFloorTile:     { rgb: hexLin(0xa2d4db), rough: 0.18, metal: 0.0 },
-  poolWallTile:      { rgb: hexLin(0x9acfd6), rough: 0.15, metal: 0.0 },
+  poolFloorTile:     { rgb: hexLin(glazeHex(basinGlaze.floor)), rough: 0.18, metal: 0.0 },
+  poolWallTile:      { rgb: hexLin(glazeHex(basinGlaze.wall)), rough: 0.15, metal: 0.0 },
   cosmicMosaic:      { rgb: hexLin(0x28568a), rough: 0.24, metal: 0.06, isMosaic: true },
   towerConcrete:     { rgb: hexLin(0xd8e2dc), rough: 0.74, metal: 0.0 },
   poolCoping:        { rgb: hexLin(0x5fa0a4), rough: 0.16, metal: 0.0 },
   pilasterTile:      { rgb: hexLin(0x66aab0), rough: 0.15, metal: 0.0 },
+  reededGlass: { rgb: [0.70,0.83,0.79], rough: 0.25, metal: 0.0, glassT: 0.68 },
   vestibuleDoor:     { rgb: [0.82, 0.88, 0.88], rough: 0.14, metal: 0.02, glassT: 0.76 },
   corridorFarWindow: { rgb: hexLin(0x7c8e8a), rough: 0.45, metal: 0.0 },
   gutterGrate:       { rgb: hexLin(0x8ea09c), rough: 0.55, metal: 0.1 },
@@ -52,19 +58,32 @@ const MAT_DEFS = {
   radiatorMetal:     { rgb: hexLin(0x95a9a5), rough: 0.48, metal: 0.35 },
   lifeguardRed:      { rgb: hexLin(0xb8422d), rough: 0.52, metal: 0.0 },
   lampGlobe:         { rgb: hexLin(0xe6eee8), rough: 0.28, metal: 0.0, isLamp: true },
-  laneFloatRed:      { rgb: hexLin(0xba3626), rough: 0.42, metal: 0.0 },
-  laneFloatWhite:    { rgb: hexLin(0xe2e8e4), rough: 0.42, metal: 0.0 },
-  laneFloatBlue:     { rgb: hexLin(0x1a5e8c), rough: 0.42, metal: 0.0 },
-  glassClean:        { rgb: [0.86, 0.92, 0.93], rough: 0.05, metal: 0.0, glassT: 0.86 },
-  glassDirty:        { rgb: [0.46, 0.52, 0.49], rough: 0.55, metal: 0.0, glassT: 0.42 },
+  laneFloatRed:      { rgb: hexLin(floatColors.laneFloatRed), rough: 0.42, metal: 0.0 },
+  laneFloatWhite:    { rgb: hexLin(floatColors.laneFloatWhite), rough: 0.42, metal: 0.0 },
+  laneFloatBlue:     { rgb: hexLin(floatColors.laneFloatBlue), rough: 0.42, metal: 0.0 },
+  glassClean:        { rgb: [0.86, 0.92, 0.93], rough: 0.05, metal: 0.0, glassT: glazing.glassClean },
+  glassDirty:        { rgb: [0.46, 0.52, 0.49], rough: 0.55, metal: 0.0, glassT: glazing.glassDirty },
   glassShard:        { rgb: [0.55, 0.65, 0.64], rough: 0.18, metal: 0.1, glassT: 0.55 },
+  drainSilt: { rgb: hexLin(0x685939), rough: 0.81, metal: 0 },
+  oldPaper: { rgb: hexLin(0xa29473), rough: 0.89, metal: 0.0 },
   plasterFlake:      { rgb: hexLin(0x8e9890), rough: 0.90, metal: 0.0 },
-  fallenLeaf:        { rgb: hexLin(0x8a6d36), rough: 0.72, metal: 0.0, isLeaf: true },
+  fallenLeaf:        { rgb: hexLin(0x8a6d36), rough: 0.72, metal: 0.0 },
   exteriorConcrete:  { rgb: hexLin(0x454e4c), rough: 0.92, metal: 0.0 },
   exteriorGround:    { rgb: hexLin(0x545948), rough: 0.95, metal: 0.0 },
   birchBark:         { rgb: hexLin(0xdcd9cf), rough: 0.82, metal: 0.0 },
   birchLeafInUse:    { rgb: hexLin(0x6b7758), rough: 0.48, metal: 0.0, isLeaf: true },
   birchLeafRuin:     { rgb: hexLin(0x586248), rough: 0.54, metal: 0.0, isLeaf: true },
+  lockerEnamel: { rgb: hexLin(0x648280), rough: .43, metal: .26 },
+  ringShell: { rgb: hexLin(0xb8422d), rough: 0.52, metal: 0 },
+  ringBand: { rgb: hexLin(0xd8d6bf), rough: 0.48, metal: 0 },
+  ringRope: { rgb: hexLin(0xbcb79c), rough: 0.88, metal: 0 },
+  frostedGlass: {rgb:[.96,.99,.98], rough:.42, metal:0, glassT:.91},
+  clockRim:{rgb:hexLin(0xb7bdbb),rough:.165,metal:.94},
+  clockDial:{rgb:hexLin(0xeeeada),rough:.38,metal:0},
+  clockAged:{rgb:hexLin(0xada994),rough:.75,metal:0},
+  clockHand:{rgb:hexLin(0x1f2726),rough:.42,metal:.08},
+  clockGlass:{rgb:[.98,.99,.99],rough:.055,metal:0,glassT:.93},
+
 };
 
 const matNames = Object.keys(MAT_DEFS);
@@ -84,19 +103,21 @@ const nMat = new THREE.Matrix3();
 const instMat = new THREE.Matrix4();
 const worldMat = new THREE.Matrix4();
 
-arch.root.traverse((obj) => {
+function collectMesh(obj, mask) {
   if (!obj.isMesh) return;
   const bake = obj.userData.bake || {};
   const mKey = bake.matKey || 'vaultConcrete';
   const mId = matIndex[mKey] !== undefined ? matIndex[mKey] : 0;
   const def = MAT_DEFS[mKey] || MAT_DEFS.vaultConcrete;
 
-  let flags = (bake.stateMask || 3) & 3;
+  let flags = (mask || bake.stateMask || 3) & 3;
   if (bake.hasUV2) flags |= 4;
   if (bake.alphaCutout || def.isLeaf) flags |= 8;
   if (bake.glass || def.glassT !== undefined) flags |= 16;
   if (def.isMosaic) flags |= 32;
   if (def.isLamp) flags |= 64;
+  if (mKey==='reededGlass') flags |= 128;
+  if (mKey==='frostedGlass') flags |= 256;
 
   const geo = obj.geometry;
   const pos = geo.attributes.position;
@@ -161,7 +182,13 @@ arch.root.traverse((obj) => {
       });
     }
   }
+}
+arch.root.traverse(obj => collectMesh(obj));
+arch.updateLanes(1);
+arch.root.traverse(obj => {
+  if (obj.userData.bake?.lane) collectMesh(obj, 2);
 });
+arch.updateLanes(0);
 
 // Binary Layout (little-endian):
 //   Header (3 uint32): numTris, numMats, numLamps
@@ -237,3 +264,15 @@ console.log(JSON.stringify({
   inUseTris: triRecords.filter((t) => (t.flags & 1) !== 0).length,
   ruinTris: triRecords.filter((t) => (t.flags & 2) !== 0).length,
 }));
+
+// Pass the same fixed lighting studies to the CUDA renderer.
+import {inspection} from './src/inspection.js';
+const views = Object.entries(SPEC.cameras).filter(([, c]) => c.label);
+for(const [name,pos,lookAt,fov] of inspection) views.push([name,{pos,lookAt,fov}]);
+fs.writeFileSync(path.join(BAKER_DIR, 'views.inc'), views.map(([name, c]) =>
+  `{"_${name}", Vec3(${c.pos}), Vec3(${c.lookAt}), ${c.fov}, SUB_W, SUB_H, SUB_SPP, ${c.era ?? 1}},`
+).join('\n')+'\n');
+
+fs.writeFileSync(path.join(BAKER_DIR,'drainage.inc'), SPEC.variant==='B' ? drainageSource(true) : '__device__ inline float basinFilm(float,float){return -1.f;}\n');
+
+fs.writeFileSync(path.join(BAKER_DIR,'ceramic.inc'),ceramicConstants(true));

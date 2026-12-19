@@ -1,0 +1,7 @@
+view,mode,volume_delta,floor_luma,delta_from_open
+rays,open,50.142,148.527,0.0
+rays,blocked,5.055,105.148,45.841
+rays,restored,50.141,148.527,0.0
+pool,open,24.752,114.118,0.0
+pool,blocked,0.11,56.787,29.732
+pool,restored,24.703,114.118,0.049

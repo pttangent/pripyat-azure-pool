@@ -2,6 +2,6 @@
   "lm_spp": 768, "lm_bounces": 5, "lm_res": 1024,
   "gt_A_res": "1280x720", "gt_A_spp": 256,
   "gt_BC_res": "960x540", "gt_BC_spp": 160,
-  "inuse": {"gt_A_s": 7.202, "gt_B_s": 4.725, "gt_C_s": 3.886, "lm_bake_s": 24.552},
-  "ruin":  {"gt_A_s": 7.307, "gt_B_s": 4.389, "gt_C_s": 4.460, "lm_bake_s": 23.509}
+  "inuse": {"gt_A_s": 7.434, "gt_B_s": 4.412, "gt_C_s": 3.693, "lm_bake_s": 19.510},
+  "ruin":  {"gt_A_s": 5.509, "gt_B_s": 4.350, "gt_C_s": 2.752, "lm_bake_s": 16.450}
 }

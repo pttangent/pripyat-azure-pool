@@ -264,6 +264,13 @@ __device__ inline float poolWaveH_pt(float x, float z, float t) {
     h += sinf(z * 4.55f - x * 1.35f - t * 3.10f) * 0.0095f * windAtten;
     h += cosf(z * 7.20f + x * 2.35f - t * 3.95f) * 0.0052f * windAtten;
     h += sinf(z * 11.4f - x * 3.80f - t * 4.80f) * 0.0028f * windAtten;
+    // Reflected capillary waves at the four coping edges (water_fields.js).
+    float wx = fmaxf(0.f,fminf(x-5.5f,30.5f-x));
+    float wz = fmaxf(0.f,fminf(z-3.75f,16.25f-z));
+    h += 0.013f*(expf(-2.35f*wx)*cosf(16*wx)*sinf(z*4.1f-4.6f*t)
+                +expf(-2.35f*wz)*cosf(16*wz)*sinf(x*4.1f-4.6f*t));
+    h += 0.006f*(expf(-5.2f*wx)*cosf(27*wx)*sinf(z*8.7f-6.3f*t)
+                +expf(-5.2f*wz)*cosf(27*wz)*sinf(x*8.7f-6.3f*t));
     float dJ1 = hypotf(x - 9.5f, z - 3.75f);
     float dJ2 = hypotf(x - 18.0f, z - 3.75f);
     float dJ3 = hypotf(x - 26.5f, z - 3.75f);
@@ -335,53 +342,14 @@ __device__ inline float sstep_pt(float a, float b, float x) {
     float t = clampf((x - a) / denom, 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
-__device__ inline float ruinDeckWaterDepth_pt(float x, float z) {
-    if (x > 5.38f && x < 30.62f && z > 3.63f && z < 16.37f) return -1.0f;
-    float dxP = fmaxf(5.5f - x, fmaxf(x - 30.5f, 0.0f));
-    float dzP = fmaxf(3.75f - z, fmaxf(z - 16.25f, 0.0f));
-    float distPool = hypotf(dxP, dzP);
-    float gutterLow = expf(-powf(distPool / 1.25f, 1.6f)) * 0.46f;
-    float shiftX = x - z * 0.34f;
-    float dPort = 99.0f;
-    for (int i = 0; i < 6; i++) dPort = fminf(dPort, fabsf(shiftX - (4.5f + i * 5.4f)));
-    float northRain = expf(-powf(dPort / 1.55f, 2.0f)) * sstep_pt(3.85f, 2.0f, z) * sstep_pt(0.25f, 1.25f, z) * 0.58f;
-    float northGutter = sstep_pt(0.85f, 2.65f, z) * sstep_pt(3.75f, 2.90f, z) * 0.34f;
-    float westPath = expf(-powf((x - 3.45f) / 1.75f, 2.0f)) * sstep_pt(6.2f, 10.0f, z) * sstep_pt(17.8f, 14.0f, z) * 0.54f;
-    float sbLow = expf(-powf((x - 4.30f) / 0.90f, 2.0f)) * sstep_pt(4.0f, 5.4f, z) * sstep_pt(16.6f, 14.8f, z) * 0.30f;
-    float southWalk = expf(-powf((z - 17.65f) / 1.05f, 2.0f)) * sstep_pt(5.5f, 8.0f, x) * sstep_pt(30.5f, 27.5f, x) * 0.25f;
-    float eastLow = expf(-powf((x - 32.3f) / 1.55f, 2.0f)) * sstep_pt(4.2f, 7.5f, z) * sstep_pt(16.8f, 13.5f, z) * 0.42f;
-    float bp = (x - 1.8f) / 5.4f + 0.5f;
-    float bayPhase = fabsf(bp - floorf(bp) - 0.5f) * 5.4f;
-    float slabJoint = expf(-powf(bayPhase / 0.48f, 2.0f)) * 0.18f;
-    float ladLow = (expf(-hypotf(x - 8.0f, z - 3.05f) * 1.05f)
-                  + expf(-hypotf(x - 24.0f, z - 3.05f) * 1.05f)
-                  + expf(-hypotf(x - 8.2f, z - 17.15f) * 0.92f)
-                  + expf(-hypotf(x - 17.6f, z - 17.60f) * 0.88f)
-                  + expf(-hypotf(x - 25.0f, z - 17.05f) * 0.92f)) * 0.46f;
-    float topoLow = fmaxf(fmaxf(northRain + northGutter, westPath + sbLow), fmaxf(fmaxf(eastLow, southWalk), ladLow)) + gutterLow * 0.48f + slabJoint;
-    float wx = (drNoise_pt(x * 0.56f + 1.9f, z * 0.56f + 6.4f) - 0.5f) * 1.55f;
-    float wz = (drNoise_pt(x * 0.56f + 7.3f, z * 0.56f + 2.1f) - 0.5f) * 1.55f;
-    float slabUndul = drFbm_pt((x + wx) * 0.52f, (z + wz) * 0.52f);
-    float fineMicro = drNoise_pt(x * 3.10f + 3.1f, z * 3.10f + 8.7f);
-    return (topoLow + slabUndul * 0.52f + fineMicro * 0.12f) - 0.68f;
-}
-__device__ inline float ruinBasinWaterDepth_pt(float x, float z) {
-    float dShal = hypotf((x - 8.35f), (z - 9.6f) * 0.72f);
-    float dDeep = hypotf((x - 27.8f), (z - 10.2f) * 0.62f);
-    float shalDrain = expf(-powf(dShal / 2.65f, 1.80f)) * 0.64f;
-    float deepDrain = expf(-powf(dDeep / 3.55f, 1.75f)) * 0.74f;
-    float dCoveZ = fminf(z - 3.75f, 16.25f - z);
-    float dCoveX = fminf(x - 5.5f, 30.5f - x);
-    float coveLow = expf(-fmaxf(0.0f, dCoveZ) * 0.95f) * 0.30f + expf(-fmaxf(0.0f, dCoveX) * 0.85f) * 0.32f;
-    float slopeWarp = (drFbm_pt(x * 0.42f + 3.1f, z * 0.42f + 7.4f) - 0.5f) * 2.2f;
-    float flatMask = fmaxf(sstep_pt(11.6f + slopeWarp, 9.2f + slopeWarp, x),
-                           sstep_pt(24.4f + slopeWarp * 0.6f, 26.0f + slopeWarp * 0.6f, x));
-    float wx = (drNoise_pt(x * 0.55f + 4.2f, z * 0.55f + 1.8f) - 0.5f) * 1.55f;
-    float wz = (drNoise_pt(x * 0.55f + 9.1f, z * 0.55f + 5.5f) - 0.5f) * 1.55f;
-    float slabUndul = drFbm_pt((x + wx) * 0.48f, (z + wz) * 0.48f);
-    float fineMicro = drNoise_pt(x * 2.80f + 6.4f, z * 2.80f + 2.3f);
-    float topo = (fmaxf(shalDrain, deepDrain) + coveLow * 0.72f) * flatMask;
-    return (topo + slabUndul * 0.48f * flatMask + fineMicro * 0.10f) - 0.50f;
+#include "drainage.inc"
+#include "ceramic.inc"
+
+__device__ inline float lipSlope(float offset, float gap, float lip) {
+    float distance = fabsf(offset)-gap*0.5f;
+    if (distance < 0.f || distance > lip) return 0.f;
+    float t=1.f-distance/lip;
+    return copysignf(LIP_SLOPE*t*t,-offset);
 }
 
 __device__ inline bool traceBVH(const DeviceScene& sc, const Vec3& ro, const Vec3& rd, float tmax, HitInfo& hit, bool skipGlass) {
@@ -462,20 +430,14 @@ __device__ inline bool traceBVH(const DeviceScene& sc, const Vec3& ro, const Vec
         }
     } else if (sc.state == 1 && rd.y < -1e-5f) {
         // Drainage-topography driven low-point puddles (synced 1:1 with water_fields.js — ZERO ovals!)
-        // Deck puddle sits 6mm above y=0.300f so transmitted rays NEVER tunnel through deck into dark void!
-        float yPlanes[3] = { 0.306f, -1.380f, -4.478f };
-        for (int k = 0; k < 3; k++) {
+        const float yPlanes[2] = {-1.380f,-4.478f};
+        for (int k=0;k<2;k++) {
             float tw = (yPlanes[k] - ro.y) / rd.y;
             if (tw > 0.002f && tw < hit.t) {
                 Vec3 pw = ro + rd * tw;
-                bool ok = false;
-                if (k == 0 && pw.x > 0.2f && pw.x < 35.8f && pw.z > 0.2f && pw.z < 19.8f) {
-                    ok = ruinDeckWaterDepth_pt(pw.x, pw.z) > 0.01f;
-                } else if (k == 1 && pw.x > 5.52f && pw.x < 12.15f && pw.z > 3.78f && pw.z < 16.22f) {
-                    ok = ruinBasinWaterDepth_pt(pw.x, pw.z) > 0.01f;
-                } else if (k == 2 && pw.x > 24.85f && pw.x < 30.48f && pw.z > 3.78f && pw.z < 16.22f) {
-                    ok = ruinBasinWaterDepth_pt(pw.x, pw.z) > 0.01f;
-                }
+                bool ok = ((k==0 && pw.x>5.52f && pw.x<11.99f) ||
+                          (k==1 && pw.x>25.01f && pw.x<30.48f)) &&
+                          pw.z>3.78f && pw.z<16.22f && basinFilm(pw.x,pw.z)>0.01f;
                 if (ok) {
                     hit.t = tw;
                     hit.triId = -1;
@@ -547,7 +509,7 @@ __device__ inline Vec3 traceSunTransmittanceRGB(const DeviceScene& sc, const Vec
                     if (sampleLeafAlpha(sc.leafAlpha, tu, tv) < 0.36f) continue;
                     // Real birch twig clusters let ~26-30% neutral warm-white dappled sunlight filter through micro-gaps
                     // between tiny leaves (INTERVENE.md #35/#36/#37: warm-white dappled sunbeams, NEVER neon green!)
-                    Vec3 leafT = (sc.state == 0) ? Vec3(0.30f, 0.33f, 0.27f) : Vec3(0.27f, 0.30f, 0.24f);
+                    Vec3 leafT = (sc.state == 0) ? Vec3(0.30f) : Vec3(0.27f);
                     trans = trans * leafT;
                     if (trans.y < 0.025f) return Vec3(0.0f);
                     continue;
@@ -719,6 +681,21 @@ __device__ inline Vec3 evalDirectNEE(const DeviceScene& sc, const Vec3& p, const
 }
 
 // Trace multi-bounce path starting from (ro, rd)
+// Two interfaces of the reeded privacy screen (front ribs, flat rear).
+__device__ inline bool bendGlass(Vec3 incident, Vec3 n, float eta, Vec3& outDir) {
+    float ci = -dot3(incident,n);
+    float k = 1.0f-eta*eta*(1.0f-ci*ci);
+    if(ci<=0.0f || k<=0.0f) return false;
+    outDir=norm3(incident*eta+n*(eta*ci-sqrtf(k)));
+    return true;
+}
+// Acid-etched outer pane. Sample the same angular lobe for camera
+// paths and hemispherical sky visibility. Reject back-scattering here.
+__device__ inline Vec3 frostLobe(Vec3 d, Vec3 n, float width, uint32_t& rng) {
+    float angle = width * (randf(rng)<0.20f ? 2.1f : 1.0f);
+    Vec3 v = sampleCone(d,cosf(angle),rng);
+    return dot3(v,n)*dot3(d,n)>0.f ? v : d;
+}
 __device__ Vec3 tracePath(const DeviceScene& sc, Vec3 ro, Vec3 rd, int maxBounces, uint32_t& rng, bool isCameraRay) {
     Vec3 radiance(0.0f);
     Vec3 throughput(1.0f);
@@ -760,8 +737,12 @@ __device__ Vec3 tracePath(const DeviceScene& sc, Vec3 ro, Vec3 rd, int maxBounce
                     rd = norm3(rd * eta + hit.n * (eta * cosI - sqrtf(k)));
                     ro = hit.p - hit.geomN * 0.015f;
                     // Beer-Lambert shallow-to-deep crystal-clear Soviet turquoise absorption (never dark/oily, INTERVENE #41!)
-                    float depthT = clampf((hit.p.x - 12.0f) / 13.0f, 0.0f, 1.0f);
-                    float dEst = 1.4f + depthT * 3.1f;
+                    // Absorb only along the underwater leg, including early
+                    // intersections with the wall, steps or shallow floor.
+                    HitInfo bottom;
+                    float dEst=0.0f;
+                    if(rd.y<0.0f && traceBVH(sc,ro,rd,150.0f,bottom,false))
+                        dEst=bottom.t;
                     Vec3 beer(expf(-0.26f * dEst), expf(-0.045f * dEst), expf(-0.040f * dEst));
                     // Subtle suspended pool-water turquoise scattering
                     radiance = radiance + throughput * Vec3(0.012f, 0.068f, 0.072f) * (1.0f - beer.x) * 0.85f;
@@ -774,7 +755,7 @@ __device__ Vec3 tracePath(const DeviceScene& sc, Vec3 ro, Vec3 rd, int maxBounce
         // Handle Ruin low-point CLEAR rainwater puddles (INTERVENE #41: clear water over wet tiles, NEVER black oil!)
         if (hit.waterHit == 2) {
             float cosI = fmaxf(0.02f, -dot3(rd, hit.n));
-            float fresnel = 0.035f + 0.965f * powf(1.0f - cosI, 4.6f);
+            float fresnel = 0.02037f + 0.97963f * powf(1.0f - cosI, 5.0f);
             if (randf(rng) < fresnel) {
                 ro = hit.p + Vec3(0, 0.012f, 0);
                 rd = norm3(rd - hit.n * (2.0f * dot3(rd, hit.n)));
@@ -792,6 +773,41 @@ __device__ Vec3 tracePath(const DeviceScene& sc, Vec3 ro, Vec3 rd, int maxBounce
 
         const RawTri& tr = sc.tris[hit.triId];
         const RawMat& mt = sc.mats[tr.matId];
+
+        if (tr.flags & 256u) {
+            float f=powf(1.f-fminf(1.f,fabsf(dot3(rd,hit.geomN))),5.f);
+            bool pass=randf(rng)<mt.glassT*(1.f-f);
+            if(!pass) rd=rd-hit.geomN*(2.f*dot3(rd,hit.geomN));
+            else throughput=throughput*Vec3(mt.r,mt.g,mt.b);
+            rd=frostLobe(rd,hit.geomN,mt.rough,rng);
+            ro=hit.p+hit.geomN*(pass ? -.002f : .002f);
+            continue;
+        }
+        if (tr.flags & 128u) {
+            float uv = (1.0f-hit.u-hit.v)*tr.uv0[0] + hit.u*tr.uv1[0] + hit.v*tr.uv2[0];
+            float phase = uv*66.0f;
+            float slope = (2.0f*(phase-floorf(phase))-1.0f)*0.76f;
+            // PlaneGeometry rotated around Y: local U points towards -Z.
+            Vec3 rib = norm3(Vec3(sqrtf(1.0f-slope*slope),0,-0.82f*slope));
+            bool front = hit.geomN.x>0.0f;
+            Vec3 entry = front ? rib : hit.geomN;
+            Vec3 exitN = front ? hit.geomN : rib*(-1.0f);
+            Vec3 internal, transmitted;
+            if (randf(rng)<mt.glassT && bendGlass(rd,entry,1.0f/1.51f,internal)
+                    && bendGlass(internal,exitN,1.51f,transmitted)
+                    && dot3(transmitted,hit.geomN)<0.0f) {
+                ro = hit.p + internal*0.008f;
+                rd = transmitted;
+            } else {
+                Vec3 reflected = rd-entry*(2.0f*dot3(rd,entry));
+                if(dot3(reflected,hit.geomN)<=0.0f)
+                    reflected = rd-hit.geomN*(2.0f*dot3(rd,hit.geomN));
+                rd = reflected;
+                ro = hit.p + hit.geomN*0.002f;
+                throughput = throughput*Vec3(mt.r,mt.g,mt.b);
+            }
+            continue;
+        }
 
         // Glass pane transmission vs faint reflection
         if (tr.flags & 16u) {
@@ -838,6 +854,7 @@ __device__ Vec3 tracePath(const DeviceScene& sc, Vec3 ro, Vec3 rd, int maxBounce
 
         // Evaluate albedo (sampling cosmic mosaic texture when flags & 32!)
         Vec3 albedo(mt.r, mt.g, mt.b);
+        bool mortar=false;
         if (tr.flags & 32u) {
             float w = 1.0f - hit.u - hit.v;
             float tu = w * tr.uv0[0] + hit.u * tr.uv1[0] + hit.v * tr.uv2[0];
@@ -851,15 +868,37 @@ __device__ Vec3 tracePath(const DeviceScene& sc, Vec3 ro, Vec3 rd, int maxBounce
             }
         } else if (tr.matId == 5u || tr.matId == 6u || tr.matId == 7u || tr.matId == 8u) {
             // Physical ceramic tile grout + per-tile shade variation + Ruin drained-basin waterline & patina!
-            float tileFreq = (tr.matId == 7u || tr.matId == 8u) ? 4.0f : 2.5f;
+            bool smallTile=tr.matId==7u || tr.matId==8u;
+            float pitch=smallTile?SMALL_PITCH:LARGE_PITCH;
+            float joint=smallTile?SMALL_JOINT:LARGE_JOINT;
+            float lip=smallTile?SMALL_LIP:LARGE_LIP;
+            float tileFreq=1.f/pitch;
             float uCoord = (fabsf(hit.geomN.y) > 0.5f) ? hit.p.x : ((fabsf(hit.geomN.x) > 0.5f) ? hit.p.z : hit.p.x);
             float vCoord = (fabsf(hit.geomN.y) > 0.5f) ? hit.p.z : hit.p.y;
-            float gx = fabsf(uCoord * tileFreq - floorf(uCoord * tileFreq) - 0.5f);
-            float gy = fabsf(vCoord * tileFreq - floorf(vCoord * tileFreq) - 0.5f);
-            float isGrout = (gx > 0.455f || gy > 0.455f) ? 1.0f : 0.0f;
-            float tileHash = drHash_pt(floorf(uCoord * tileFreq), floorf(vCoord * tileFreq));
-            albedo = albedo * (0.93f + 0.14f * tileHash);
-            if (isGrout > 0.5f) albedo = albedo * 0.58f;
+            // Six dark-blue lane guides and 1 m crossbars on the floor.
+            // Match the world dimensions and sRGB #123e56 of makePoolFloorTexture.
+            if(tr.matId==7u){
+                float lane=(hit.p.z-3.75f)*(6.0f/12.5f);
+                float dz=fabsf(lane-floorf(lane)-0.5f)*(12.5f/6.0f);
+                float endX=fminf(fabsf(hit.p.x-7.5f),fabsf(hit.p.x-28.5f));
+                bool stripe = hit.p.x>=7.5f && hit.p.x<=28.5f && dz<0.12f;
+                if(stripe || (endX<0.12f && dz<0.5f))
+                    albedo=Vec3(0.00605f,0.04817f,0.09306f);
+            }
+            float du=uCoord-pitch*floorf(uCoord*tileFreq+.5f);
+            float dv=vCoord-pitch*floorf(vCoord*tileFreq+.5f);
+            mortar=fminf(fabsf(du),fabsf(dv))<joint*.5f;
+            float tileHash=drHash_pt(floorf(uCoord*tileFreq),floorf(vCoord*tileFreq));
+            if(mortar) {
+                // Mortar is continuous through the cobalt ceramic lane markings.
+                albedo=Vec3(mt.r,mt.g,mt.b)*.52f;
+            } else {
+                albedo=albedo*(.93f+.14f*tileHash);
+                float su=lipSlope(du,joint,lip), sv=lipSlope(dv,joint,lip);
+                Vec3 gradient=fabsf(hit.geomN.y)>.5f ? Vec3(su,0,sv) :
+                    (fabsf(hit.geomN.x)>.5f ? Vec3(0,sv,su) : Vec3(su,sv,0));
+                hit.n=norm3(hit.n+gradient-hit.n*dot3(hit.n,gradient));
+            }
             if (sc.state == 1) {
                 float grime = drFbm_pt(hit.p.x * 0.38f + 2.1f, (fabsf(hit.geomN.y) > 0.5f ? hit.p.z : hit.p.y) * 0.38f + 5.3f);
                 if (tr.matId == 7u || tr.matId == 8u) {
@@ -925,7 +964,7 @@ __device__ Vec3 tracePath(const DeviceScene& sc, Vec3 ro, Vec3 rd, int maxBounce
             // Next bounce: Fresnel-driven glazed ceramic tile reflections + metallic specular vs diffuse cosine hemisphere!
             float cosI = fmaxf(0.02f, -dot3(rd, hit.n));
             float fresnelTile = 0.055f + 0.88f * powf(1.0f - cosI, 4.2f);
-            float tileSpecProb = (mt.rough < 0.36f) ? clampf(fresnelTile * (1.0f - mt.rough * 1.15f) * 1.35f, 0.04f, 0.78f) : 0.0f;
+            float tileSpecProb = (!mortar && mt.rough < 0.36f) ? clampf(fresnelTile * (1.0f - mt.rough * 1.15f) * 1.35f, 0.04f, 0.78f) : 0.0f;
             float specProb = (mt.metal > 0.4f) ? 0.68f : tileSpecProb;
             if (randf(rng) < specProb) {
                 Vec3 refl = norm3(rd - hit.n * (2.0f * dot3(rd, hit.n)));
@@ -982,7 +1021,8 @@ __global__ void renderGTKernel(
 
         // True BVH-traced volumetric Tyndall single scattering inside the pool hall (portholes + skylight)!
         // Warm-white direct sunlight scattering on humid mist (1986) / dry plaster dust (Ruin), dual-lobe Mie phase!
-        float sigma = (sc.state == 0) ? 0.026f : 0.086f;
+        float sigma = (sc.state == 0) ? 0.014f : 0.026f;
+        float extinction = (sc.state == 0) ? 0.014f : 0.046f;
         float g1 = (sc.state == 0) ? 0.62f : 0.68f;
         float g2 = -0.22f;
         float cosT = dot3(rd, sunDir);
@@ -999,7 +1039,7 @@ __global__ void renderGTKernel(
             if (sp.x > 0.15f && sp.x < 35.85f && sp.z > 0.15f && sp.z < 19.85f && sp.y > -4.4f && sp.y < 11.6f) {
                 // Suspended dust/humidity slightly denser near floor/pool and sunlit apertures
                 float dustH = 0.78f + 0.42f * clampf(1.0f - (sp.y + 1.0f) / 12.0f, 0.0f, 1.0f);
-                volAcc = volAcc + traceSunTransmittanceRGB(sc, sp, sunDir, 120.0f) * (stepL * dustH);
+                volAcc = volAcc + traceSunTransmittanceRGB(sc, sp, sunDir, 120.0f) * (stepL * dustH * expf(-extinction*t));
             }
         }
         col = col + sunCol * volAcc * (sigma * pW * sc.light.sunInt * 0.16f);
@@ -1065,6 +1105,8 @@ __global__ void bakeLightmapKernel(
             }
             if (hit.waterHit == 0 && hit.triId >= 0 && (sc.tris[hit.triId].flags & 16u)) {
                 glassTrans *= sc.mats[sc.tris[hit.triId].matId].glassT;
+                if(sc.tris[hit.triId].flags & 256u)
+                    rd=frostLobe(rd,hit.geomN,sc.mats[sc.tris[hit.triId].matId].rough,rng);
                 curRo = hit.p + rd * 0.018f;
                 if (glassTrans < 0.02f) { hitOpaque = false; break; }
                 continue;
@@ -1303,7 +1345,7 @@ static void saveBinaryFloatRGB(const char* path, const std::vector<Vec3>& img, i
     fclose(f);
 }
 
-int main() {
+int main(int argc, char** argv) {
     FILE* f = fopen("scene.bin", "rb");
     if (!f) { fprintf(stderr, "Missing scene.bin\n"); return 1; }
     uint32_t numTris = 0, numMats = 0, numLamps = 0;
@@ -1369,11 +1411,14 @@ int main() {
     for (int i = 0; i < LM_SIZE * LM_SIZE; i++) hValInit[i] = hGbuf[i].valid;
 
     // 3 synced cameras matching SPEC.cameras (A = hero SW deck, B = NW across pool, C = NE diving tower back toward portholes!)
-    struct CamSpec { const char* suffix; Vec3 pos; Vec3 look; float fov; int w; int h; int spp; };
-    CamSpec gtCams[3] = {
+    struct CamSpec { const char* suffix; Vec3 pos; Vec3 look; float fov; int w; int h; int spp; int era; };
+    CamSpec gtCams[] = {
         { "",   Vec3(camData[0], camData[1], camData[2]), Vec3(camData[3], camData[4], camData[5]), camData[6], GT_W,  GT_H,  GT_SPP  },
         { "_B", Vec3(2.2f, 1.85f, 3.1f),                  Vec3(26.0f, 3.3f, 14.5f),                 52.0f,      SUB_W, SUB_H, SUB_SPP },
         { "_C", Vec3(32.8f, 1.95f, 5.8f),                 Vec3(5.0f, 3.7f, 12.2f),                  54.0f,      SUB_W, SUB_H, SUB_SPP },
+#if __has_include("views.inc")
+#include "views.inc"
+#endif
     };
 
     cudaEvent_t ev0, ev1;
@@ -1382,8 +1427,16 @@ int main() {
     float gtTimes[2][3] = {};
     float lmTimes[2] = {};
 
+    // A single study must not emit lightmaps from an earlier era.
+    int requestedEra = -1;
+    if (argc == 2) {
+        for (int i = 3; i < sizeof(gtCams)/sizeof(CamSpec); ++i)
+            if (strcmp(argv[1], gtCams[i].suffix) == 0) requestedEra = gtCams[i].era;
+        if (requestedEra < 0) return 2;
+    }
     const char* stateNames[2] = { "inuse", "ruin" };
     for (int st = 0; st < 2; st++) {
+        if (requestedEra >= 0 && requestedEra != st) continue;
         uint32_t mask = (st == 0) ? 1u : 2u;
         std::vector<RawTri> stTris;
         stTris.reserve(numTris);
@@ -1405,8 +1458,11 @@ int main() {
         // 1. Render Multi-Camera Ground Truth Path-Traced Reference Images (Cameras A, B, C!)
         dim3 blk(16, 16);
         char fn[128];
-        for (int ci = 0; ci < 3; ci++) {
+        for (int ci = 0; ci < sizeof(gtCams)/sizeof(CamSpec); ci++) {
             const CamSpec& cs = gtCams[ci];
+            if (ci >= 3 && cs.era != st) continue;
+            // Optional study-only render for a changed camera on a fixed scene.
+            if (argc == 2 && (ci < 3 || strcmp(argv[1],cs.suffix)!=0)) continue;
             float thf = tanf(cs.fov * 0.5f * PI / 180.0f);
             Vec3 cFwd = norm3(cs.look - cs.pos);
             Vec3 cRight = norm3(cross3(cFwd, Vec3(0,1,0)));
@@ -1417,11 +1473,12 @@ int main() {
             cudaEventRecord(ev1);
             cudaEventSynchronize(ev1);
             float ms = 0.0f; cudaEventElapsedTime(&ms, ev0, ev1);
-            gtTimes[st][ci] = ms * 0.001f;
+            if (ci < 3) gtTimes[st][ci] = ms * 0.001f;
             std::vector<Vec3> hGT(cs.w * cs.h);
             cudaMemcpy(hGT.data(), dGT, cs.w * cs.h * sizeof(Vec3), cudaMemcpyDeviceToHost);
             snprintf(fn, sizeof(fn), "out/gt_%s%s.hdrbin", stateNames[st], cs.suffix);
             saveBinaryFloatRGB(fn, hGT, cs.w, cs.h);
+            if (argc==2) return 0;
         }
         printf("[%s] Multi-camera Ground Truth PT (A=%.2fs, B=%.2fs, C=%.2fs) done!\n",
                stateNames[st], gtTimes[st][0], gtTimes[st][1], gtTimes[st][2]);

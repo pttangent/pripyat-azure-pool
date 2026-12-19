@@ -1,14 +1,27 @@
+import {rainLines} from './weather.js';
+import { inspection } from './inspection.js';
+const labels=['看台下緣','淋浴窗','回望泳池','掛衣廊','更衣櫃','跳台護梯','北柱接縫','蓮蓬頭孔板','淋浴閥輪'];
+const cameraViews={...SPEC.cameras,
+  clockStudy:{label:'材質近景 · 西牆時鐘',era:0,pos:[1.76,5.61,9.55],lookAt:[0,5.55,10],fov:51},
+  concreteStudy:{label:'材質近景 · 跳台混凝土',era:1,pos:[31.45,2.24,16.13],lookAt:[33.3,3.07,17.13],fov:57},
+  rainBench:{label:'雨天 · 北窗積水',era:1,pos:[12,1.05,3.4],lookAt:[15.7,.65,.65],fov:60},
+  rainChair:{label:'雨天 · 救生椅',era:1,pos:[17,1.22,17],lookAt:[21,.65,18.5],fov:60},
+  deepEnd:{label:'1986 · 跳台與深水區',era:0,pos:[28,10.32,11.04],lookAt:[28.04,0,11.04],fov:76},...Object.fromEntries(inspection.map(([name,pos,lookAt,fov],i)=>
+  [name,{pos,lookAt,fov,label:'巡查 0'+(i+1)+' · '+labels[i],era:1}]))};
+import { assignMetalRooms, metalProbe, autumn } from './season.js';
 // Azure Pool v3 — Walkable Photorealistic Physics-First Browser Scene
-// Two states, same geometry, separated RTX 5090 CUDA baked GI (G key toggles Bounce light),
+// Two states, same geometry, separated baked GI (G key toggles Bounce light),
 // true planar water/puddle reflections, shadow-map volumetric sunlight raymarching,
 // grounded WASD + Mouse Look + Dual-Zone Touch navigation & in-scene point-and-fix coordinates.
 
 import * as THREE from 'three';
+import {laneDetail} from './lane_ropes.js';
 import { SPEC, poolFloorY } from './spec.js';
 import { buildArchitecture, batchArchitecture } from './architecture.js';
-import { createMaterials, attachSwayingLeafShadows, SHARED_UNIFORMS, getPendingTextures } from './materials.js';
+import { createMaterials, attachPaneShadows, attachSwayingLeafShadows, SHARED_UNIFORMS, getPendingTextures } from './materials.js';
 import { createWaterSystem } from './water.js';
 import { createSkyAndLights, createPostPipeline } from './effects.js';
+import { createXR, patchShaderMaterials, setDirectDisplay } from './xr.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -43,26 +56,121 @@ try {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0c1718);
 
-  const camSpecA = SPEC.cameras.A;
+  const camSpecA = cameraViews.A;
   const camera = new THREE.PerspectiveCamera(camSpecA.fov, window.innerWidth / window.innerHeight, 0.12, 260);
 
   // Build materials, shared architecture & exterior silver birch forest
   const { mats, leafMap } = createMaterials(THREE);
   const arch = buildArchitecture(THREE, mats);
+  SHARED_UNIFORMS.uDeckCharts.value=arch.deckCharts;
+  // Keep the exporter charts intact. The lower shaft texels are inside
+  // the plinth. Sample the exposed strip, leaving contact to screen AO.
+  arch.root.traverse(o=>{
+    if(!o.isMesh)return;
+    const name=o.parent.name,g=o.geometry,uv=g.attributes.uv2;
+    if(!uv)return;
+    if(name.startsWith('porthole_sill_'))uv.array.fill(0);
+    if(name.startsWith('colPlinth_N_')){
+      // The narrow collar shares the nearest exposed shaft irradiance.
+      const src=arch.root.getObjectByName(name.replace('colPlinth','col')).children[0].geometry.attributes.uv2;
+      const n=src.count/6,m=uv.count/6;
+      for(let i=0;i<uv.count;i++){
+        const face=Math.floor(i/m),start=(face===2||face===3?4:face)*n;
+        let v=Infinity;
+        for(let j=0;j<n;j++)v=Math.min(v,src.getY(start+j));
+        uv.setXY(i,src.getX(start+Math.floor((i%m)*n/m)),v+.001);
+      }
+    }
+    if(!name.startsWith('col_N_'))return;
+    const count=uv.count/6;
+    for(const face of [0,1,4,5]){
+      let lo=Infinity,hi=-Infinity;
+      for(let i=face*count;i<(face+1)*count;i++){
+        lo=Math.min(lo,uv.getY(i));hi=Math.max(hi,uv.getY(i));
+      }
+      for(let i=face*count;i<(face+1)*count;i++)
+        uv.setY(i,uv.getY(i)+.078*(hi-uv.getY(i)));
+    }
+  });
+  assignMetalRooms(THREE,arch.root,mats);
   batchArchitecture(THREE, arch);
   scene.add(arch.root);
   attachSwayingLeafShadows(THREE, arch.foliageMeshes, leafMap);
+  attachPaneShadows(THREE, arch.root);
 
   // Physical sky, directional sun (4096 shadow map), Sputnik lights, planar water/puddles, post pipeline
-  const lightRig = createSkyAndLights(THREE, scene, arch.lampPositions);
-  const waterSys = createWaterSystem(THREE);
+  const lightRig = createSkyAndLights(THREE, scene);
+  SHARED_UNIFORMS.uSunMatrix.value = lightRig.sun.shadow.matrix;
+  SHARED_UNIFORMS.uIncidentSun.value = new THREE.Vector3();
+  // Refraction only traces hits inside the basin. Keep coping and
+  // dynamically moving ropes, plus the same lights as the main pass.
+  const basinBounds=new THREE.Box3(
+    new THREE.Vector3(SPEC.pool.xMin-.24,-SPEC.pool.depthEast-.1,SPEC.pool.zMin-.24),
+    new THREE.Vector3(SPEC.pool.xMax+.24,SPEC.hall.deckY+.1,SPEC.pool.zMax+.24));
+  const worldBounds=new THREE.Box3();
+  scene.updateMatrixWorld(true);
+  scene.traverse(o=>{
+    if(o.isLight)o.layers.enable(5);
+    if(!o.isMesh)return;
+    if(o.isInstancedMesh){o.layers.enable(5);return;}
+    if(!o.geometry.boundingBox)o.geometry.computeBoundingBox();
+    worldBounds.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);
+    if(basinBounds.intersectsBox(worldBounds))o.layers.enable(5);
+  });
+  const updateDetail=params.has('still')?null:laneDetail(THREE,arch.root);
+  const waterSys = createWaterSystem(THREE,lightRig);
   scene.add(...waterSys.allMeshes);
   const pipeline = createPostPipeline(THREE, renderer, scene, camera, lightRig);
+  const xrPreview = params.has('xrpreview'); // desktop check of the VR render path
+  let xrSys = null;
 
+  const updateSteel=metalProbe(THREE,scene,renderer,mats,waterSys);
+  const updateLeaves=autumn(THREE,scene,leafMap);
+  const changes=[];
+  for (const [era,group] of Object.entries(arch.stateGroups)) {
+    if (!['inuse','ruin'].includes(era)) continue;
+    group.traverse(obj=>{
+      if(!obj.isMesh) return;
+      const id=obj.userData.bake?.matKey || '';
+      let threshold=0.5;
+      if (/birch/.test(id)) threshold=0.38;
+      else if (/glassClean|glassDirty|vestibule/.test(id)) threshold=0.46;
+      else if (/glassShard/.test(id)) threshold=0.49;
+      else if (/fallenLeaf/.test(id)) threshold=0.59;
+      else if (/oldPaper/.test(id)) threshold=0.68;
+      else if (/plasterFlake/.test(id)) threshold=0.74;
+      changes.push({obj,threshold,ruin:era==='ruin'});
+    });
+  }
   // Interactive & capture state
   const isCaptureMode = params.has('capture');
-  let targetState = params.get('state') === 'ruin' ? 1 : 0;
+  const study = $('study');
+  for (const [key,view] of Object.entries(cameraViews))
+    if (view.label) study.add(new Option(view.label,key));
+  study.onchange = () => {
+    const key=study.value;
+    if (!key) return;
+    if(key.startsWith("rain"))setWeather("rain");
+    setState(cameraViews[key].era ?? 1,true);
+    setCameraPreset(key,false);
+    study.blur();
+    showToast(cameraViews[key].label+' · WASD 開始探索');
+  };
+  const initialView = params.get('camera');
+  let targetState = params.has('state') ? +(params.get('state')==='ruin') :
+    (cameraViews[initialView]?.era ?? +!!cameraViews[initialView]?.label);
   let state = targetState;
+  const rain=rainLines(THREE,SHARED_UNIFORMS);
+  scene.add(rain);
+  const modes=['clear','rain','after'];
+  let weather=params.get('weather') || (isCaptureMode?'clear':'rain');
+  function setWeather(mode){
+    weather=modes.includes(mode)?mode:'clear';
+    $('weatherBtn').textContent='R · '+({clear:'晴天',rain:'陣雨',after:'雨後'})[weather];
+    $('weatherBtn').classList.toggle('active',weather!=='clear');
+    $('stateTitle').textContent=targetState ? ({clear:'午後斜陽',rain:'天窗下的陣雨',after:'雨後餘光'})[weather]+' · 空池禁止跳水' : '尚未消失的未來';
+  }
+  $('weatherBtn').onclick=()=>{setState(1);setWeather(modes[(modes.indexOf(weather)+1)%3]);};
   let lastShadowState = -1;
   // Walk mode is ON by default for interactive exploration (INTERVENE #48), OFF only during deterministic ?capture
   let navMode = isCaptureMode ? 'anchor' : 'walk'; // 'walk' | 'fly' | 'anchor'
@@ -90,6 +198,7 @@ try {
     reflection: true,
     caustics: true,
     shafts: true,
+    referenceDisplay: params.has('referenceDisplay'),
   };
 
   function showToast(msg, ms = 2200) {
@@ -133,7 +242,7 @@ try {
   }
 
   function setCameraPreset(name = 'A', keepWalk = !isCaptureMode) {
-    const c = SPEC.cameras[name] || SPEC.cameras.A;
+    const c = cameraViews[name] || cameraViews.A;
     camera.fov = c.fov || 56;
     camera.position.set(c.pos[0], c.pos[1], c.pos[2]);
     camera.up.set(0, 1, 0);
@@ -141,6 +250,8 @@ try {
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld(true);
     currentCamera = name;
+    study.value = c.label ? name : '';
+    if (c.label) keepWalk=false;
     alignAngles();
     velVec.set(0, 0, 0);
     navMode = keepWalk ? 'walk' : 'anchor';
@@ -186,18 +297,23 @@ try {
     $('useBtn').classList.toggle('active', !targetState);
     $('ruinBtn').classList.toggle('active', !!targetState);
     $('stateYear').textContent = targetState ? '02 — PRESENT RUIN' : '01 — 1986 IN USE';
-    $('stateTitle').textContent = targetState ? '午後斜陽與乾涸池底' : '尚未消失的未來';
+    setWeather(weather);
+    $('weatherBtn').hidden=!targetState;
     $('stateDesc').textContent = targetState
       ? 'WASD 行走（可走入乾池與南側走廊）· 拖曳環視 · I 標記問題座標'
       : 'WASD 沿泳池甲板行走 · 滑鼠拖曳環視（雙擊鎖定準星）· G 切換反彈光';
     // If switching back to 1986 while walking inside the pool basin, pop visitor safely onto South deck!
-    if (!targetState && navMode === 'walk' && isInsidePool(camera.position.x, camera.position.z, 0.25)) {
-      camera.position.z = SPEC.pool.zMax + 0.85;
+    if (!xrSys?.active && !targetState && (navMode === 'walk' || camera.position.y<0.1) && isInsidePool(camera.position.x, camera.position.z, 0.25)) {
+      setCameraPreset('B',!isCaptureMode);
+      camera.position.z = SPEC.pool.zMin - 0.85;
       camera.position.y = SPEC.hall.deckY + EYE_HEIGHT;
     }
   }
 
   function resize() {
+    if (renderer.xr.isPresenting) return;
+    if(!isCaptureMode) renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5,
+      Math.sqrt(1800000/Math.max(1,innerWidth*innerHeight))));
     renderer.setSize(window.innerWidth, window.innerHeight);
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
@@ -212,13 +328,21 @@ try {
       lastShadowState = shadowKey;
     }
     SHARED_UNIFORMS.uRuin.value = state;
+    SHARED_UNIFORMS.uWet.value=weather==='clear'?0:state;
+    SHARED_UNIFORMS.uRain.value=weather==='rain'?state:0;
+    rain.visible=SHARED_UNIFORMS.uRain.value>0;
     SHARED_UNIFORMS.uBounceOn.value = effects.bounce ? 1.0 : 0.0;
     SHARED_UNIFORMS.uCausticsOn.value = effects.caustics ? 1.0 : 0.0;
 
-    arch.stateGroups.inuse.visible = state < 0.5;
-    arch.stateGroups.ruin.visible = state >= 0.5;
+    arch.stateGroups.inuse.visible = state < 1;
+    arch.stateGroups.ruin.visible = state > 0;
+    for (const {obj,threshold,ruin} of changes) obj.visible = (state>=threshold)===ruin;
 
-    lightRig.update(state, mats.lampGlobe);
+    lightRig.update(state,mats.lampGlobe);
+    for(const tree of arch.foliageMeshes) {
+      const scale=tree.userData.bake.stateMask===1 ? 1+0.20*state : 0.8+0.2*state;
+      tree.scale.y=scale;
+    }
   }
 
   // Simple physical collision helpers (INTERVENE #48)
@@ -235,7 +359,7 @@ try {
   }
 
   function getFloorYAt(x, z) {
-    if (targetState >= 0.5 && isInsidePool(x, z, -0.05)) {
+    if (state >= 0.90 && isInsidePool(x, z, -0.05)) {
       return poolFloorY(THREE.MathUtils.clamp(x, SPEC.pool.xMin, SPEC.pool.xMax));
     }
     return SPEC.hall.deckY;
@@ -273,7 +397,17 @@ try {
     const prevDoorX = findDoorCorridor(prevX);
     const doorAllowed = (inDoorX !== null) && (Math.abs(pos.x - inDoorX) < 0.78 || prevZ > 19.65);
 
-    if (pos.z > 19.45) {
+    if (prevZ>20.34 && prevX>11.4 && prevX<17.2) {
+      pos.x=THREE.MathUtils.clamp(pos.x,11.5+r,17.1-r);
+      pos.z=Math.min(28.2-r,pos.z);
+      if (Math.abs(pos.x-15.3)>0.67) pos.z=Math.max(20.35,pos.z);
+      pushOutAABB(pos,11.5,12.9,23.92,24.08,r);
+      pushOutAABB(pos,14.2,17.1,23.92,24.08,r);
+      pushOutAABB(pos,12.45,12.55,20.9,23.3,r);
+      pushOutAABB(pos,14.3,16.6,23.29,23.92,r);
+      pushOutAABB(pos,15.17,15.27,25.7,26.4,r);
+      pushOutAABB(pos,14.56,17.1,27.47,28.2,r);
+    } else if (pos.z > 19.45) {
       const activeDoor = prevZ > 19.65 ? (prevDoorX ?? inDoorX) : (doorAllowed ? inDoorX : null);
       if (activeDoor !== null) {
         // Inside 8.2m South corridor: clamp within corridor walls & doorway jambs
@@ -291,13 +425,15 @@ try {
     // 2. Pool basin collision:
     //    - 1986 In-Use: solid pool coping keeps visitor dry on the tiled deck!
     //    - Present Ruin: visitor can freely walk into the empty drained basin!
-    if (targetState < 0.5) {
+    if (state < 0.90 || targetState < 0.5) {
       pushOutAABB(pos, SPEC.pool.xMin, SPEC.pool.xMax, SPEC.pool.zMin, SPEC.pool.zMax, 0.38);
     }
 
     // 3. Simple furniture / diving-tower AABBs (only when near deck height)
     if (pos.y > -0.2 && pos.z < 19.8) {
       // Diving tower concrete base (SE corner)
+      for(const p of SPEC.divingTower.platforms) pushOutAABB(pos,32.5,32.98,p.zCenter+.35,p.zCenter+.83,r);
+      pushOutAABB(pos,34.31,35.04,16.375,17.325,r);
       pushOutAABB(pos, 32.8, 35.6, 16.5, 19.5, r);
       // South benches (solid bays x = 9.9, 20.7, 31.5)
       for (const bx of [9.9, 20.7, 31.5]) {
@@ -309,7 +445,11 @@ try {
   }
 
   function moveNav(dt) {
-    if (navMode === 'anchor') return;
+    if (navMode === 'anchor') {
+      if (![...keys].some(k=>['KeyW','KeyA','KeyS','KeyD'].includes(k)) && !joyX && !joyY) return;
+      setNavMode('walk');
+      study.value='';
+    }
     camera.rotation.set(pitch, yaw, 0, 'YXZ');
 
     const fwd = new THREE.Vector3();
@@ -384,7 +524,7 @@ try {
     const pt = pitch.toFixed(3);
     const st = targetState ? 'ruin' : '1986';
     const bnc = effects.bounce ? '1' : '0';
-    const q = `?state=${st}&pos=${px},${py},${pz}&yaw=${yw}&pitch=${pt}&bounce=${bnc}`;
+    const q = `?state=${st}&pos=${px},${py},${pz}&yaw=${yw}&pitch=${pt}&weather=${weather}&bounce=${bnc}`;
     const base = `${location.origin === 'null' ? location.href.split('?')[0] : location.origin + location.pathname}`;
     const hitLine = hit
       ? `Target hit: (${hit.point.x.toFixed(2)}, ${hit.point.y.toFixed(2)}, ${hit.point.z.toFixed(2)}) dist=${hit.distance.toFixed(2)}m mat=${hit.object.userData?.bake?.matKey || hit.object.name || 'mesh'}`
@@ -422,6 +562,42 @@ try {
     showToast('已下載乾淨截圖');
   }
 
+  // Keep the endpoint probes independent of playback direction. Only
+  // prepare a missing endpoint on the first scrub between the two eras.
+  const cachedEras=new Set();
+  function drawScene(texReady,moving=false) {
+    if(texReady && state>0 && state<1 && cachedEras.size<2){
+      const progress=state;
+      const previous=cachedEras.values().next().value ?? 0;
+      try {
+        for(const era of [0,1]){
+          if(cachedEras.has(era)) continue;
+          state=era;
+          applyState();
+          updateLeaves(era);
+          arch.updateLanes(era);
+          updateDetail?.(camera,renderer.domElement.height,era);
+          renderer.shadowMap.needsUpdate=true;
+          updateSteel(era);
+          cachedEras.add(era);
+        }
+        updateSteel(previous);
+      } finally {
+        state=progress;
+        renderer.shadowMap.needsUpdate=true;
+      }
+    }
+    applyState();
+    updateLeaves(state);
+    arch.updateLanes(state);
+    updateDetail?.(camera,xrSys?.active?2160:renderer.domElement.height,state);
+    if(texReady && (state===0 || state===1)){updateSteel(state);cachedEras.add(state);}
+    if (xrSys?.active || xrPreview) pipeline.renderDirect(state, effects, waterSys);
+    else pipeline.render(state, effects, waterSys,moving);
+  }
+
+  const lastEye=new THREE.Vector3(),lastOrientation=new THREE.Quaternion();
+  let lastMotion=-Infinity,slowFrames=0,reduceMotion=false;
   function renderFrame(now = performance.now()) {
     const realDt = Math.max(0, (now - lastNow) / 1000);
     const dt = Math.min(realDt, 0.07);
@@ -429,17 +605,41 @@ try {
     if (!paused) animationTime += dt;
     SHARED_UNIFORMS.uTime.value = animationTime;
 
-    state = THREE.MathUtils.damp(state, targetState, 3.0, dt);
-    if (Math.abs(state - targetState) < 0.001) state = targetState;
+    const aging = state !== targetState;
+    if (aging) {
+      const step = Math.min(realDt,0.35) / 12;
+      state += THREE.MathUtils.clamp(targetState-state,-step,step);
+      $('stateYear').textContent = String(Math.round(1986+state*40))+'  ·  '+Math.round(state*100)+'%';
+      renderer.shadowMap.needsUpdate = true;
+    }
+    if (Math.abs(state-targetState)<0.001) {
+      state=targetState;
+      if (aging) $('stateYear').textContent = targetState ? '02 — PRESENT RUIN' : '01 — 1986 IN USE';
+    }
 
-    moveNav(dt);
+    if (xrSys?.active) xrSys.update(dt); else moveNav(dt);
     const texReady = getPendingTextures() === 0;
-    if (renderCount < 5 || (texReady && settledFrames < 3) || (!paused && renderCount % 6 === 0)) {
+    // Camera movement does not change the orthographic sun projection.
+    // Keep the foliage shadow stable until lighting or geometry changes.
+    if (renderCount < 5 || (texReady && settledFrames < 3)) {
       renderer.shadowMap.needsUpdate = true;
     }
 
-    applyState();
-    pipeline.render(state, effects, waterSys);
+    const moved=camera.position.distanceToSquared(lastEye)>1e-7 ||
+      Math.abs(camera.quaternion.dot(lastOrientation))<.99999998;
+    lastEye.copy(camera.position);
+    lastOrientation.copy(camera.quaternion);
+    if(moved)lastMotion=now;
+    // Ignore shader warmup and one-off long frames. Latch until still
+    // so the quality cannot oscillate when a cheaper frame arrives.
+    if(paused || xrSys?.active || xrPreview || now-lastMotion>220){
+      slowFrames=0;
+      reduceMotion=false;
+    }else if(settledFrames>6 && realDt<.25){
+      slowFrames=Math.max(0,slowFrames+(realDt>.029?1:-1));
+      if(slowFrames>=4)reduceMotion=true;
+    }
+    drawScene(texReady,reduceMotion);
 
     frames++;
     frameSum += realDt;
@@ -453,11 +653,11 @@ try {
       fps = frames / frameSum;
       frames = 0;
       frameSum = 0;
-      const giMode = SHARED_UNIFORMS.uHasBakedGI.value > 0.5 ? 'RTX5090 BAKED GI' : 'ANALYTICAL GI';
+      const giMode = SHARED_UNIFORMS.uHasBakedGI.value > 0.5 ? '5-BOUNCE BAKED GI' : 'ANALYTICAL GI';
       $('metrics').textContent =
         `${giMode} · BOUNCE ${effects.bounce ? 'ON' : 'OFF'}\n` +
         `${fps.toFixed(1)} FPS · ${arch.stats.totalTris.toLocaleString()} tris · UV2 ${arch.atlasInfo.count} charts\n` +
-        `CAM ${currentCamera} · ${window.innerWidth}×${window.innerHeight}`;
+        `CAM ${currentCamera} · ${pipeline.postMat.uniforms.uResolution.value.toArray().join("×")}`;
     }
 
     if (texReady && settledFrames >= 4 && !window.__AZURE_ERROR__) {
@@ -465,7 +665,7 @@ try {
       window.__AZURE_READY__ = true;
       if (isCaptureMode && paused && settledFrames >= 6) return;
     }
-    requestAnimationFrame(renderFrame);
+    if (!xrSys?.active) requestAnimationFrame(renderFrame);
   }
 
   // UI controls & keyboard bindings
@@ -510,13 +710,14 @@ try {
   window.addEventListener('blur', () => { keys.clear(); lookPointerId = null; joyPointerId = null; joyX = 0; joyY = 0; });
 
   window.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
     keys.add(e.code);
     if (e.repeat) return;
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
     if (e.code === 'Digit1') setState(0);
     if (e.code === 'Digit2') setState(1);
     if (e.code === 'Tab') { e.preventDefault(); setState(targetState ? 0 : 1); }
+    if(e.code==='KeyR'&&!e.repeat){if(!targetState){setWeather('rain');setState(1);}else $('weatherBtn').click();}
     if (e.code === 'KeyG') { effects.bounce = !effects.bounce; updateBounceUI(); }
     if (e.code === 'KeyF') {
       setNavMode(navMode === 'fly' ? 'walk' : 'fly');
@@ -695,7 +896,20 @@ try {
 
   // Diagnostic API for automated verification & walkthrough tests
   window.azure = {
-    setState,
+    refreshProbes() {
+      if (!isCaptureMode || !paused || (state!==0 && state!==1)) throw new Error('Use a still endpoint');
+      renderer.shadowMap.needsUpdate=true;
+      updateSteel(state,true);
+    },
+    // Offline capture can sample the same transition without frame timing jitter.
+    renderAt(progress,seconds) {
+      if (!isCaptureMode || !paused) throw new Error('Use ?capture&still');
+      state=THREE.MathUtils.clamp(progress,0,1);
+      SHARED_UNIFORMS.uTime.value=seconds;
+      renderer.shadowMap.needsUpdate=true;
+      drawScene(true);
+    },
+    setState,setWeather,
     setCameraPreset,
     setFree,
     setNavMode,
@@ -717,6 +931,7 @@ try {
     },
     benchmark,
     metrics: () => ({
+      renderSize:pipeline.postMat.uniforms.uResolution.value.toArray(),
       totalTris: arch.stats.totalTris,
       uv2Charts: arch.atlasInfo.count,
       drawCalls: renderer.info.render.calls,
@@ -731,6 +946,36 @@ try {
     scene,
     camera,
   };
+
+  patchShaderMaterials(scene);
+  if (xrPreview) { setDirectDisplay(THREE, renderer, true); effects.reflection = false; }
+  let desktopReflection = effects.reflection;
+  xrSys = createXR(THREE, renderer, scene, camera, {
+    preview: xrPreview,
+    getYaw: () => yaw,
+    floorAt: (x, z) => getFloorYAt(x, z),
+    collide: (pos, px, pz) => resolveWalkCollision(pos, px, pz),
+    toggleState: () => setState(targetState ? 0 : 1),
+    toggleBounce: () => { effects.bounce = !effects.bounce; updateBounceUI(); },
+    onStart: () => {
+      // Screen-space planar reflections assume one projection; off until made stereo-correct.
+      desktopReflection = effects.reflection;
+      effects.reflection = false;
+      navMode = 'walk';
+      renderer.shadowMap.needsUpdate = true;
+      renderer.setAnimationLoop(renderFrame);
+    },
+    onEnd: () => {
+      renderer.setAnimationLoop(null);
+      effects.reflection = xrPreview ? false : desktopReflection;
+      alignAngles();
+      pitch = 0;
+      camera.rotation.set(pitch, yaw, 0, 'YXZ');
+      lastNow = performance.now();
+      resize();
+      requestAnimationFrame(renderFrame);
+    },
+  });
 
   setCameraPreset(currentCamera, !isCaptureMode);
   applyPoseFromURL();

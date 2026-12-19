@@ -3,13 +3,18 @@
 import zipfile, io, os, time, subprocess, json, sys
 
 TOKEN = os.environ['GPU_NODE_TOKEN']  # set in your environment; never commit it
-PROXY = os.environ.get('HTTPS_PROXY', '').rsplit(':', 1)[0] + ':3130'
+# Preserve the hosted runner's proxy convention. Local installs can use
+# a direct connection or specify GPU_NODE_PROXY explicitly.
+_host_proxy = os.environ.get('HTTPS_PROXY')
+PROXY = os.environ.get('GPU_NODE_PROXY',
+                       _host_proxy.rsplit(':', 1)[0] + ':3130' if _host_proxy else '')
 BASE = os.environ.get('GPU_NODE_BASE', 'http://localhost:8765')
 
 def curl(*args, max_time=300):
     r = subprocess.run(
-        ['curl', '--fail', '--retry', '2', '--retry-all-errors', '--max-time', str(max_time),
-         '-s', '--proxy', PROXY, '-H', f'Authorization: Bearer {TOKEN}', *args],
+        ['curl', '--fail', '--retry', '0' if '-F' in args else '2', '--retry-all-errors', '--max-time', str(max_time),
+         '-sS', '--proxy', PROXY, '-H', '@-', *args],
+        input=f'Authorization: Bearer {TOKEN}\n',
         capture_output=True, text=True
     )
     if r.returncode != 0:
@@ -42,12 +47,7 @@ def submit_and_wait(files_dict, out_zip_path=None, timeout_s=600):
                 raise RuntimeError(f'ai001 job {jid} ended with {st}')
             if out_zip_path:
                 os.makedirs(os.path.dirname(os.path.abspath(out_zip_path)), exist_ok=True)
-                subprocess.run(
-                    ['curl', '--fail', '--retry', '2', '--retry-all-errors', '--max-time', '300',
-                     '-s', '--proxy', PROXY, '-H', f'Authorization: Bearer {TOKEN}',
-                     '-o', out_zip_path, f'{BASE}/jobs/{jid}/out'],
-                    check=True
-                )
+                curl('-o', out_zip_path, f'{BASE}/jobs/{jid}/out')
             return jid, s
     raise TimeoutError(f'ai001 job {jid} timed out after {timeout_s}s')
 

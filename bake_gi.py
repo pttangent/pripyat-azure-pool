@@ -85,6 +85,8 @@ if r.returncode != 0:
     jid, _ = submit_and_wait({
         'job.py': job_py,
         'pathtracer.cu': ('path', os.path.join(BAKER, 'pathtracer.cu')),
+        'ceramic.inc': ('path', os.path.join(BAKER, 'ceramic.inc')),
+        'drainage.inc': ('path', os.path.join(BAKER, 'drainage.inc')),
         'scene.bin': ('path', os.path.join(BAKER, 'scene.bin')),
         'birch_leaf_alpha_256.bin': ('path', os.path.join(ASSETS, 'birch_leaf_alpha_256.bin')),
         'cosmic_mosaic_256x144.rgb': ('path', os.path.join(ASSETS, 'cosmic_mosaic_256x144.rgb')),

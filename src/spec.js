@@ -6,8 +6,23 @@
 
 import { ARCH_VARIANT } from './variant_config.js';
 
+// Centre x,z and full width, depth. The same reveals bound both rain
+// ingress and the solar disc on the wash-room ceiling.
+const slabs=[
+  [14.85,23.07,4.76,6.06], [11.92,20.52,1.10,.96],
+  [11.92,24.70,1.10,2.8], [11.48,22.15,.22,2.3],
+  [14.3,27.58,5.86,1.44], [11.9,26.48,1.06,.76], [16.7,26.48,1.06,.76],
+];
+function opening(left,right,near,far){
+  const x0=left[0]+left[2]/2, x1=right[0]-right[2]/2;
+  const z0=near[1]+near[3]/2, z1=far[1]-far[3]/2;
+  return [(x0+x1)/2,(z0+z1)/2,(x1-x0)/2,(z1-z0)/2];
+}
 export const SPEC = {
+  annexRoof:{slabs,front:opening(slabs[3],slabs[0],slabs[1],slabs[2]),
+    rear:opening(slabs[5],slabs[6],slabs[0],slabs[4])},
   variant: ARCH_VARIANT, // 'A' = Arched Windows on North wall; 'B' = Round Portholes + Vault Skylight Strip
+  metalProbes: {clock:[.72,5.55,10],changing:[13.47,1.65,22.13],hall:[8.3,1.32,4.65],annex:[15.55,1.6,26.72]},
   hall: {
     lengthX: 36.0,
     widthZ: 20.0,
@@ -69,6 +84,8 @@ export const SPEC = {
   },
   // Variant B: Architectural Continuous Skylight Strip integrated into the Barrel Vault crown
   skylight: {
+    bayWidth:2.7, northRemnantZ:9.18,
+    openBays:[1,4,6,8],
     xMin: 4.5,
     xMax: 31.5,
     zMin: 8.15,
@@ -88,9 +105,9 @@ export const SPEC = {
     baseX: 34.1,
     baseZ: 17.8,
     platforms: [
-      { height: 3.0, width: 0.78, length: 2.75, xTip: 30.85, zCenter: 15.65 },
-      { height: 5.0, width: 0.78, length: 3.05, xTip: 30.55, zCenter: 15.55 },
-      { height: 7.5, width: 0.82, length: 3.35, xTip: 30.25, zCenter: 15.45 },
+      { height: 3.0, width: 0.78, xTip: 28.5, zCenter: 3.75 + 4.5 * (12.5 / 6) },
+      { height: 5.0, width: 0.78, xTip: 28.0, zCenter: 3.75 + 3.5 * (12.5 / 6) },
+      { height: 7.5, width: 0.82, xTip: 27.5, zCenter: 3.75 + 2.5 * (12.5 / 6) },
     ],
     railingHeight: 1.0,
   },
@@ -102,6 +119,27 @@ export const SPEC = {
     diameter: 0.56,
   },
   cameras: {
+    litter: { pos:[9.15,0.58,1.98], lookAt:[9.81,0.38,1.18], fov:48, label:'窗下 · 風積物' },
+    socket: { pos:[8.84,0.65,2.94], lookAt:[8.23,0.52,3.48], fov:54, label:'扶梯 · 接座' },
+    rear: { pos:[4.48,1.72,24.10], lookAt:[4.50,1.8,28.2], fov:51, label:'南廊 · 後窗' },
+    gallery: { pos:[27.25,1.74,17.08], lookAt:[18.6,2.35,19.82], fov:60, label:'看台下 · 反彈光' },
+    dry: { pos:[2.75,1.6,15.65], lookAt:[4.69,0.62,11.26], fov:52, label:'池岸 · 起跳台' },
+    silhouette: { pos:[14.33,1.6,24.76], lookAt:[15.55,1.78,26.6], fov:40, label:'硬光剪影 · 淋浴間' },
+    contrast: { pos:[14.32,1.70,26.68], lookAt:[12.76,2.02,28.1], fov:47, label:'明暗對照 · 天井' },
+    rim: { pos:[7.53,0.28,4.73], lookAt:[8.23,1.02,3.75], fov:51, label:'輪廓逆光 · 扶梯' },
+    rays: { pos:[5.98,0.13,5.75], lookAt:[19.5,1.7,9.3], fov:59, label:'丁達爾光 · 淺池' },
+    pool: { pos:[8.06,-0.94,11.95], lookAt:[8.65,-1.32,9.4], fov:55, label:'積水倒影 · 漏雨' },
+    ribSide: { pos:[14.14,1.75,20.85], lookAt:[12.5,1.9,22.1], fov:49, label:'長虹玻璃 · 斜角' },
+    ribBack: { pos:[12.02,1.75,22.1], lookAt:[12.5,1.9,22.1], fov:49, label:'長虹玻璃 · 反面' },
+    ribNear: { pos:[13.24,1.65,22.8], lookAt:[12.5,1.93,22.43], fov:49, label:'長虹玻璃 · 近看凸紋' },
+    prism: { pos:[14.14,1.75,22.43], lookAt:[12.48,1.85,22.17], fov:49, label:'長虹玻璃 · 更衣間' },
+    rescue: { pos:[13.11,1.47,2.49], lookAt:[12.60,1.47,0.53], fov:53, label:'救生圈 · 抓繩與掛架' },
+    pier: { pos:[11.83,1.43,1.43], lookAt:[12.58,1.73,0.49], fov:54, label:'材質近景 · 救生圈' },
+    sunpatch: { era:0, pos:[11.9,1.7,10.1], lookAt:[11.9,-1.4,8.5], fov:46, label:'水下焦散 · 北窗日照' },
+    caustic: { era:0, pos:[10.3,0.42,5.44], lookAt:[8.6,0.01,3.79], fov:48, label:'水線駐波 · 1986' },
+    frame: { pos:[13.57,1.67,22.52], lookAt:[13.55,1.66,26.43], fov:51, label:'框景 · 暗室望向天光' },
+    rain: { pos:[7.72,-1.1,10.68], lookAt:[8.55,-1.27,9.55], fov:49, label:'漣漪 · 排水格柵' },
+    entrance: { pos:[15.3,1.93,17.20], lookAt:[15.28,1.61,22.8], fov:55, label:'探索入口 · 南廊' },
     // Anchor A: SW deck looking diagonally E-NE across pool (left=5 receding portholes, center=pool+mosaic, right=diving tower+gallery)
     A: { pos: [0.85, 2.08, 14.55], lookAt: [30.5, 4.70, 9.25], fov: 56 },
     B: { pos: [2.2, 1.85, 3.1], lookAt: [26.0, 3.3, 14.5], fov: 52 },
@@ -127,14 +165,14 @@ export const SPEC = {
       lampIntensity: 18.0, // warm 2900K Sputnik chandeliers ON
       lampColor: [1.0, 0.85, 0.65],
       fogDensity: 0.0020,
-      exposure: 1.14,
+      exposure: 1.24,
     },
-    // Pripyat 51.4N Oblique Sun Entering Abandoned Hall (NNE azimuth, elevation 23.6 deg)
+    // Pripyat 51.4N Oblique Sun Entering Abandoned Hall (NNE azimuth, elevation 34.4 deg)
     // Clears dense understory shrubs & gives true forward Mie scattering from Cam A & B in 5090 Truth + WebGL2!
     // Direct sunlight is warm golden-white (~4500K), NEVER tinted green.
     ruin: {
-      sunTo: [-0.22, -0.40, 0.890],
-      sunColor: [1.0, 0.90, 0.72],
+      sunTo: [-0.22, -0.565, 0.795],
+      sunColor: [1.0, 0.82, 0.56],
       sunIntensity: 38.0,
       skyZenith: [0.24, 0.44, 0.68],
       skyHorizon: [0.64, 0.72, 0.76],
@@ -142,7 +180,7 @@ export const SPEC = {
       lampIntensity: 0.0, // OFF
       lampColor: [0.0, 0.0, 0.0],
       fogDensity: 0.016,
-      exposure: 1.34,
+      exposure: 1.18,
     },
   },
 };

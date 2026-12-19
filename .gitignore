@@ -3,3 +3,8 @@ __pycache__/
 iterations/
 *.hdrbin
 scene.bin
+node_modules/
+baker/bake-out.zip
+baker/study-out.zip
+
+.DS_Store

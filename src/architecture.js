@@ -1,9 +1,18 @@
+import {addClock} from './clock.js';
+import {roundedBox, roundedCylinder, filletProfile, wornChip} from './rounding.js';
+import {addShowers} from './shower.js';
+import {addAccess,ladderX,ladderZ,turnZ,exitZ} from './access.js';
+import {buildLanes} from './lane_ropes.js';
+import {birchLamina,paneShard,settle} from './windfall.js';
+import {buildRescueRing} from './rescue.js';
 // Azure Pool v3 — Shared Architectural & Exterior Birch Forest Geometry Builder
 // Runs identically in Node.js (for RTX 5090 CUDA path-tracer export) and Browser WebGL2.
 // Every static architectural mesh receives non-overlapping UV2 atlas coordinates.
 // Phase 1: no structural ruin breaches, interior vines or giant; selected B includes the designed skylight.
 
 import { SPEC, vaultY, vaultInwardNormal, poolFloorY, AtlasPacker, applyChartUV2 } from './spec.js';
+
+import { leaks } from './drainage.js';
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -17,90 +26,36 @@ function mulberry32(seed) {
 
 // Create Beveled/Chamfered BoxGeometry with smooth small-radius edge fillets (INTERVENE.md #22: ZERO knife-sharp CG edges!)
 // Preserves exact 6-slot non-overlapping unfolded UV2 layout with >=2.2 texel gutter!
-function makeBeveledBoxCore(THREE, w, h, d, bevelReq = 0.022) {
-  const geo = new THREE.BoxGeometry(w, h, d, 3, 3, 3);
-  const hx = w * 0.5, hy = h * 0.5, hz = d * 0.5;
-  const b = Math.min(bevelReq, Math.min(hx, hy, hz) * 0.28);
-  const cx = Math.max(0, hx - b);
-  const cy = Math.max(0, hy - b);
-  const cz = Math.max(0, hz - b);
-  const remapAxis = (v, half, core) => {
-    const av = Math.abs(v);
-    if (av > half * 0.99) return Math.sign(v) * half;
-    if (av > half * 0.1) return Math.sign(v) * core;
-    return v;
-  };
-  const pos = geo.attributes.position;
-  const norm = geo.attributes.normal;
-  for (let i = 0; i < pos.count; i++) {
-    const x = remapAxis(pos.getX(i), hx, cx);
-    const y = remapAxis(pos.getY(i), hy, cy);
-    const z = remapAxis(pos.getZ(i), hz, cz);
-    const qx = Math.max(-cx, Math.min(cx, x));
-    const qy = Math.max(-cy, Math.min(cy, y));
-    const qz = Math.max(-cz, Math.min(cz, z));
-    let dx = x - qx, dy = y - qy, dz = z - qz;
-    const dl = Math.hypot(dx, dy, dz);
-    if (dl > 1e-6 && b > 1e-5) {
-      dx /= dl; dy /= dl; dz /= dl;
-      pos.setXYZ(i, qx + dx * b, qy + dy * b, qz + dz * b);
-      norm.setXYZ(i, dx, dy, dz);
-    } else {
-      pos.setXYZ(i, x, y, z);
-    }
-  }
-  pos.needsUpdate = true;
-  norm.needsUpdate = true;
-  return geo;
-}
-
-// Turned metal/plastic parts retain their full envelope, with a small chamfer at
-// each exposed end. Three axial bands provide real silhouettes at modest cost.
-function makeBeveledCylinder(THREE, topR, bottomR, h, segments = 8) {
-  const geo = new THREE.CylinderGeometry(topR, bottomR, h, segments, 3);
-  const b = Math.min(0.006, h * 0.12, Math.min(topR, bottomR) * 0.16);
-  const half = h * 0.5;
-  const p = geo.attributes.position, n = geo.attributes.normal;
-  const sideCount = (segments + 1) * 4;
-  for (let i = 0; i < p.count; i++) {
-    const oldY = p.getY(i), radial = Math.hypot(p.getX(i), p.getZ(i));
-    const isEnd = Math.abs(oldY) > half * 0.99;
-    const y = isEnd ? oldY : Math.sign(oldY) * (half - b);
-    const surfaceR = bottomR + (topR - bottomR) * (y + half) / h;
-    const r = radial < 1e-8 ? 0 : surfaceR - (isEnd ? b : 0);
-    const nx = radial > 1e-8 ? p.getX(i) / radial : 0;
-    const nz = radial > 1e-8 ? p.getZ(i) / radial : 0;
-    p.setXYZ(i, nx * r, y, nz * r);
-    if (i < sideCount) {
-      const ny = (bottomR - topR) / h + Math.sign(y) * (isEnd ? 1 : 0.25);
-      const len = Math.hypot(1, ny);
-      n.setXYZ(i, nx / len, ny / len, nz / len);
-    }
-  }
-  geo.userData.edgeRadius = b;
-  return geo;
-}
-
-function makeUnwrappedBoxGeo(THREE, w, h, d, chart) {
-  const geo = makeBeveledBoxCore(THREE, w, h, d, 0.024);
+function makeUnwrappedBoxGeo(THREE, w, h, d, chart, key, scale=[1,1,1]) {
+  const radii={lifeguardRed:.014,benchWood:.008,steelFrame:.004,steelChrome:.003,
+    towerConcrete:.026,columnConcrete:.018,poolCoping:.012,doorDark:.005};
+  w*=scale[0];h*=scale[1];d*=scale[2];
+  const geo = roundedBox(THREE,w,h,d,radii[key]??.012);
   const uv = geo.attributes.uv;
   const uv2 = new Float32Array(uv.count * 2);
-  const cw = chart.uw / 3.0;
-  const ch = chart.vh / 2.0;
-  const epsU = Math.min(cw * 0.22, Math.max(cw * 0.06, 2.2 / 1024.0));
-  const epsV = Math.min(ch * 0.22, Math.max(ch * 0.06, 2.2 / 1024.0));
-  const vertsPerFace = uv.count / 6; // 16 verts per 3x3 face!
+  // Spread the arc samples across the reserved edge texels.
+  const spans = [[d,h],[d,h],[w,d],[w,d],[w,h],[w,h]];
+  const {edgeRadius:bevel,arcSteps}=geo.userData;
+  const axisUV = (v, size, extent) => {
+    const edge = Math.min(.23, Math.max(bevel/size, .66/(extent*1024)));
+    const arc=Math.min(v,1-v)*(2*arcSteps+1)/arcSteps;
+    return v<.5 ? edge*arc : 1-edge*arc;
+  };
+  const vertsPerFace = uv.count / 6;
   for (let face = 0; face < 6; face++) {
-    const col = face % 3;
-    const row = Math.floor(face / 3);
-    const fu0 = chart.u0 + col * cw + epsU;
-    const fv0 = chart.v0 + row * ch + epsV;
-    const fuw = Math.max(1e-5, cw - 2 * epsU);
-    const fvh = Math.max(1e-5, ch - 2 * epsV);
-    for (let k = 0; k < vertsPerFace; k++) {
-      const idx = face * vertsPerFace + k;
-      uv2[idx * 2] = fu0 + uv.getX(idx) * fuw;
-      uv2[idx * 2 + 1] = fv0 + uv.getY(idx) * fvh;
+    const col = face % 3, row = Math.floor(face/3);
+    // Integer cell boundaries keep the neighbour's texels out of bilinear sampling.
+    const cell = (i, n, pixels) => {
+      const start = Math.round(i*pixels/n);
+      const width = Math.round((i+1)*pixels/n)-start;
+      const pad = Math.min(width*.25,1.45);
+      return [(start+pad)/1024,(width-2*pad)/1024];
+    };
+    const [u0,du]=cell(col,3,chart.pw), [v0,dv]=cell(row,2,chart.ph);
+    for (let k=0;k<vertsPerFace;k++) {
+      const idx=face*vertsPerFace+k;
+      uv2[idx*2]=chart.u0+u0+axisUV(uv.getX(idx),spans[face][0],du)*du;
+      uv2[idx*2+1]=chart.v0+v0+axisUV(uv.getY(idx),spans[face][1],dv)*dv;
     }
   }
   geo.setAttribute('uv2', new THREE.BufferAttribute(uv2, 2));
@@ -261,19 +216,19 @@ function makeVaultRibGeo(THREE, xCenter, widthX, depth, chart, zSegs = 44) {
     arcLen[j] = arcLen[j - 1] + Math.hypot(z1 - z0, vaultY(z1) - vaultY(z0));
   }
   const totalArc = arcLen[zSegs];
-  const addStrip = (stripIdx, getPts, getNorm) => {
+  const addStrip = (stripIdx, getPts, getNorm, lo=0, hi=1) => {
     const base = positions.length / 3;
     const sv0 = chart.v0 + (stripIdx / 5.0) * chart.vh + chart.vh * 0.008;
     const sv1 = chart.v0 + ((stripIdx + 1) / 5.0) * chart.vh - chart.vh * 0.008;
     for (let iz = 0; iz <= zSegs; iz++) {
       const z = (iz / zSegs) * 20.0;
       const [p0, p1] = getPts(z);
-      const n = getNorm(z);
+      const n = getNorm(z,lo), m=getNorm(z,hi);
       const u = chart.u0 + (arcLen[iz] / totalArc) * chart.uw;
       positions.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
-      normals.push(n[0], n[1], n[2], n[0], n[1], n[2]);
-      uvs.push(arcLen[iz] * 0.5, 0, arcLen[iz] * 0.5, 0.4);
-      uv2s.push(u, sv0, u, sv1);
+      normals.push(n[0], n[1], n[2], m[0], m[1], m[2]);
+      uvs.push(arcLen[iz] * 0.5, lo*.4, arcLen[iz] * 0.5, hi*.4);
+      uv2s.push(u, sv0+(sv1-sv0)*lo, u, sv0+(sv1-sv0)*hi);
     }
     for (let iz = 0; iz < zSegs; iz++) {
       const a = base + iz * 2, b = a + 1, c = a + 2, d = a + 3;
@@ -285,18 +240,20 @@ function makeVaultRibGeo(THREE, xCenter, widthX, depth, chart, zSegs = 44) {
     const n = vaultInwardNormal(z);
     return [x, vaultY(z) + n[1] * dOff, z + n[2] * dOff];
   };
-  const diagNorm = (sx, z) => {
-    const n = vaultInwardNormal(z);
-    const nx = sx * 0.7071, ny = n[1] * 0.7071, nz = n[2] * 0.7071;
-    const l = Math.hypot(nx, ny, nz) || 1;
-    return [nx / l, ny / l, nz / l];
-  };
+  function quarter(side){
+    const angle=u=>Math.PI*.5*(side<0?u:1-u);
+    const sample=(z,u)=>depthP(xCenter+side*(hw-bev+bev*Math.cos(angle(u))),z,
+                               depth-bev+bev*Math.sin(angle(u)));
+    const normal=(z,u)=>{
+      const n=vaultInwardNormal(z),a=angle(u);
+      return [side*Math.cos(a),n[1]*Math.sin(a),n[2]*Math.sin(a)];
+    };
+    for(let j=0;j<5;j++)addStrip(2+side,z=>[sample(z,j/5),sample(z,(j+1)/5)],normal,j/5,(j+1)/5);
+  }
   addStrip(0, (z) => [outerP(xCenter - hw, z), depthP(xCenter - hw, z, depth - bev)], () => [-1, 0, 0]);
-  addStrip(1, (z) => [depthP(xCenter - hw, z, depth - bev), depthP(xCenter - hw + bev, z, depth)], (z) => diagNorm(-1, z));
   addStrip(2, (z) => [depthP(xCenter - hw + bev, z, depth), depthP(xCenter + hw - bev, z, depth)], (z) => vaultInwardNormal(z));
-  addStrip(3, (z) => [depthP(xCenter + hw - bev, z, depth), depthP(xCenter + hw, z, depth - bev)], (z) => diagNorm(1, z));
   addStrip(4, (z) => [depthP(xCenter + hw, z, depth - bev), outerP(xCenter + hw, z)], () => [1, 0, 0]);
-
+  quarter(-1); quarter(1);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
@@ -428,7 +385,7 @@ function makePortholeRingAndReveal(THREE, cx, cy, R, wallThick, ringDepth, ringO
   //   Glazing & dark rubber gasket seat deeply recessed at z=-0.42 (r=R-0.075),
   //   followed by a 33cm splayed interior concrete reveal + crisp 45° light-catching bevel + collar!
   const collarWidth = ringOuterR - R;
-  const profile = [
+  const profile = filletProfile([
     [R + 0.06, -wallThick],
     [R, -wallThick],
     [R, -0.48],
@@ -444,7 +401,7 @@ function makePortholeRingAndReveal(THREE, cx, cy, R, wallThick, ringDepth, ringO
     [R + collarWidth * 0.921, ringDepth * 0.90], // Smooth outer fillet catching rim light
     [ringOuterR, ringDepth * 0.62],
     [ringOuterR, 0.0],
-  ];
+  ],.012);
   const pLen = [0];
   for (let p = 1; p < profile.length; p++) {
     pLen.push(pLen[p - 1] + Math.hypot(profile[p][0] - profile[p - 1][0], profile[p][1] - profile[p - 1][1]));
@@ -457,15 +414,21 @@ function makePortholeRingAndReveal(THREE, cx, cy, R, wallThick, ringDepth, ringO
     const dr = r1 - r0, dz = z1 - z0;
     const dl = Math.hypot(dr, dz) || 1;
     const nr = -dz / dl, nz = dr / dl;
+    const normalAt=i=>{
+      const a=profile[Math.max(0,i-1)],b=profile[Math.min(profile.length-1,i+1)];
+      const angle=Math.atan2(b[1]-a[1],b[0]-a[0]);
+      return [-Math.sin(angle),Math.cos(angle)];
+    };
+    const [nx0,ny0]=normalAt(p),[nx1,ny1]=normalAt(p+1);
     const base = positions.length / 3;
     for (let s = 0; s <= segs; s++) {
       const a = (s / segs) * Math.PI * 2;
       const ca = Math.cos(a), sa = Math.sin(a);
       positions.push(cx + r0 * ca, cy + r0 * sa, z0);
-      normals.push(nr * ca, nr * sa, nz);
+      normals.push(nx0 * ca, nx0 * sa, ny0);
       uvs.push(s / segs, pLen[p] / totalP);
       positions.push(cx + r1 * ca, cy + r1 * sa, z1);
-      normals.push(nr * ca, nr * sa, nz);
+      normals.push(nx1 * ca, nx1 * sa, ny1);
       uvs.push(s / segs, pLen[p + 1] / totalP);
     }
     for (let s = 0; s < segs; s++) {
@@ -521,7 +484,7 @@ function makeArchedWindowReveal(THREE, cx, sillY, archSpringY, halfW, wallThick,
   // Watertight deep architectural profile in (offsetOutward, z):
   //   Matches punched wall hole at offset=0.0, z=0.0 cleanly (zero inward lip!).
   //   Deep 0.68m wall thickness, glazing pocket at z=-0.42, 33cm splayed reveal, 45° inner bevel & collar!
-  const profile = [
+  const profile = filletProfile([
     [0.06, -wallThick],
     [0.0, -wallThick],
     [0.0, -0.48],
@@ -534,7 +497,7 @@ function makeArchedWindowReveal(THREE, cx, sillY, archSpringY, halfW, wallThick,
     [0.15, ringDepth],
     [0.175, ringDepth * 0.62],
     [0.175, 0.0],
-  ];
+  ],.012);
   const pLen = [0];
   for (let p = 1; p < profile.length; p++) {
     pLen.push(pLen[p - 1] + Math.hypot(profile[p][0] - profile[p - 1][0], profile[p][1] - profile[p - 1][1]));
@@ -804,43 +767,33 @@ export function divingSpineSample(t) {
 function makeDivingSpineGeo(THREE, chart) {
   const segs = 28;
   const positions = [], normals = [], uvs = [], uv2s = [], indices = [];
-  // 8-sided chamfered aerodynamic concrete blade (INTERVENE.md #22: small-radius beveled corners catch sunlight!)
-  const b = 0.048;
-  const ringPts = (c) => {
-    const x0 = c.x - c.halfX, x1 = c.x + c.halfX;
-    const z0 = c.z - c.halfZ, z1 = c.z + c.halfZ;
-    const bx = Math.min(b, c.halfX * 0.22), bz = Math.min(b, c.halfZ * 0.22);
-    return [
-      [x0,      c.y, z0 + bz], [x0,      c.y, z1 - bz],
-      [x0 + bx, c.y, z1     ], [x1 - bx, c.y, z1     ],
-      [x1,      c.y, z1 - bz], [x1,      c.y, z0 + bz],
-      [x1 - bx, c.y, z0     ], [x0 + bx, c.y, z0     ],
-    ];
-  };
-  const invS2 = 0.70710678;
-  const faceNormals = [
-    [-1, 0, 0], [-invS2, 0, invS2], [0, 0, 1], [invS2, 0, invS2],
-    [1, 0, 0],  [invS2, 0, -invS2], [0, 0, -1], [-invS2, 0, -invS2],
-  ];
-  for (let sIdx = 0; sIdx < 8; sIdx++) {
-    const base = positions.length / 3;
-    const u0 = chart.u0 + (sIdx / 8.0) * chart.uw + chart.uw * 0.006;
-    const u1 = chart.u0 + ((sIdx + 1) / 8.0) * chart.uw - chart.uw * 0.006;
-    const n = faceNormals[sIdx];
-    const nextIdx = (sIdx + 1) % 8;
-    for (let i = 0; i <= segs; i++) {
-      const t = i / segs;
-      const pts = ringPts(divingSpineSample(t));
-      const a = pts[sIdx], bPt = pts[nextIdx];
-      const v = chart.v0 + t * chart.vh;
-      positions.push(a[0], a[1], a[2], bPt[0], bPt[1], bPt[2]);
-      normals.push(n[0], n[1], n[2], n[0], n[1], n[2]);
-      uvs.push(0, t * 4.5, 1, t * 4.5);
-      uv2s.push(u0, v, u1, v);
-    }
-    for (let i = 0; i < segs; i++) {
-      const a = base + i * 2, bI = a + 1, cI = a + 2, dI = a + 3;
-      indices.push(a, bI, cI, bI, dI, cI);
+  // Four flats and four tangent quarter arcs, retaining the eight GI strips.
+  function section(t,face,u){
+    const c=divingSpineSample(t);
+    const r=Math.min(.048,c.halfX*.22,c.halfZ*.22);
+    const x=c.halfX-r,z=c.halfZ-r;
+    const corners=[[-x,-z],[-x,z],[x,z],[x,-z]];
+    const i=face>>1, a=corners[i],b=corners[(i+1)%4];
+    const f=face%2?1:u,theta=Math.PI-(i+(face%2?u:0))*Math.PI/2;
+    return new THREE.Vector3(c.x+a[0]*(1-f)+b[0]*f+r*Math.cos(theta),
+      c.y,c.z+a[1]*(1-f)+b[1]*f+r*Math.sin(theta));
+  }
+  for(let face=0;face<8;face++){
+    const count=face%2?6:1;
+    for(let i=0;i<=segs;i++){
+      const t=i/segs;
+      for(let j=0;j<=count;j++){
+        const u=j/count,pt=section(t,face,u);
+        const dy=section(Math.min(1,t+.001),face,u).sub(section(Math.max(0,t-.001),face,u));
+        const theta=Math.PI-((face>>1)+(face%2?u:0))*Math.PI/2;
+        const nx=Math.cos(theta),nz=Math.sin(theta);
+        const n=new THREE.Vector3(nx,-(dy.x*nx+dy.z*nz)/dy.y,nz).normalize();
+        const k=positions.length/3;
+        positions.push(...pt.toArray());normals.push(...n.toArray());
+        uvs.push(u,t*4.5);
+        uv2s.push(chart.u0+(face/8+.006+u*(1/8-.012))*chart.uw,chart.v0+t*chart.vh);
+        if(i&&j)indices.push(k-count-2,k-count-1,k-1,k-count-1,k,k-1);
+      }
     }
   }
   const geo = new THREE.BufferGeometry();
@@ -849,7 +802,7 @@ function makeDivingSpineGeo(THREE, chart) {
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setAttribute('uv2', new THREE.Float32BufferAttribute(uv2s, 2));
   geo.setIndex(indices);
-  geo.computeVertexNormals();
+
   return geo;
 }
 
@@ -932,7 +885,11 @@ export function buildArchitecture(THREE, mats) {
 
   const boxSpecs = [];
   const addBox = (parent, name, w, h, d, pos, matKey, priority = 0.75, opts = {}) => {
-    const chart = packer.request(name, (w + d) * 1.35, (h + d) * 1.05, priority);
+    // Upright shafts need enough samples across the narrow side to
+    // separate the embedded edge from the exposed concrete.
+    const shaft = h>2 && w<0.65 && d>0.3 && matKey==='columnConcrete';
+    const chart = packer.request(name, Math.max((w+d)*1.35,shaft?3.6/priority:0),
+                                 (h+d)*1.05, priority);
     const holder = new THREE.Group();
     holder.name = name;
     holder.position.set(pos[0], pos[1], pos[2]);
@@ -986,7 +943,7 @@ export function buildArchitecture(THREE, mats) {
         'vaultRib', 0.45
       );
       // Exterior waterproof coping cap on top of curb
-      const cap = makeBeveledBoxCore(THREE, skLen + 0.50, 0.10, 0.34);
+      const cap = roundedBox(THREE, skLen + 0.50, 0.10, 0.34);
       cap.translate(skMidX, py + curbH + 0.05, sz + zSign * 0.12);
       addStatic(groupBoth, cap, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
     }
@@ -1001,11 +958,11 @@ export function buildArchitecture(THREE, mats) {
     }
 
     // Steel skylight glazing ridge & side purlin bars at top of curb well (beveled per INTERVENE #22!)
-    for (const lz of [sk.zMin + 0.06, 9.18, 10.0, 10.82, sk.zMax - 0.06]) {
+    for (const lz of [sk.zMin + 0.06, sk.northRemnantZ, 10.0, 10.82, sk.zMax - 0.06]) {
       const ly = vaultY(lz) + curbH - 0.04;
-      const bar = makeBeveledBoxCore(THREE, skLen, 0.07, 0.065, 0.008);
+      const bar = roundedBox(THREE, skLen, 0.07, 0.065, 0.008);
       bar.translate(skMidX, ly, lz);
-      addStatic(groupBoth, bar, 'steelFrame', { hasUV2: false, castShadow: false });
+      addStatic(groupBoth, bar, 'steelFrame', { hasUV2: false, castShadow: true });
     }
     // Slender transverse steel skylight mullions every 1.35m (2 bays per rib spacing!)
     for (let mx = sk.xMin; mx <= sk.xMax + 0.05; mx += 1.35) {
@@ -1016,36 +973,35 @@ export function buildArchitecture(THREE, mats) {
         const y1 = vaultY(z1) + curbH - 0.04;
         const len = Math.hypot(z1 - z0, y1 - y0);
         const ang = Math.atan2(y1 - y0, z1 - z0);
-        const bar = makeBeveledBoxCore(THREE, 0.052, 0.06, len + 0.02, 0.007);
+        const bar = roundedBox(THREE, 0.052, 0.06, len + 0.02, 0.007);
         bar.rotateX(-ang);
         bar.translate(mx, 0.5 * (y0 + y1), 0.5 * (z0 + z1));
-        addStatic(groupBoth, bar, 'steelFrame', { hasUV2: false, castShadow: false });
+        addStatic(groupBoth, bar, 'steelFrame', { hasUV2: false, castShadow: true });
       }
     }
 
     // 1986 In-Use: clean full-length translucent architectural skylight glazing
     const skyGlassInUse = makeSkylightStripGeo(THREE, sk.xMin, sk.xMax, sk.zMin, sk.zMax, curbH - 0.04, 12, 10);
     addStatic(groupInUse, skyGlassInUse, 'glassClean', {
-      hasUV2: false, castShadow: false, receiveShadow: false, glass: true, stateMask: 1,
+      hasUV2: false, castShadow: true, receiveShadow: false, glass: true, stateMask: 1,
     });
 
     // Present Ruin: alternating weathered dirty skylight panes & open shattered bays (real overhead shafts + sky fill!)
-    const bayCount = 10; // 2.7m per structural bay from x=4.5..31.5
+    const bayCount = Math.round(skLen/sk.bayWidth);
     for (let b = 0; b < bayCount; b++) {
-      // Leave bays 1, 3, 5, 7, 8 partially open / missing panes for organic daylight shafts & zenith sky bounce!
-      const bx0 = sk.xMin + b * 2.7;
-      const bx1 = bx0 + 2.7;
-      const isOpen = (b === 1 || b === 4 || b === 6 || b === 8);
+      const bx0 = sk.xMin + b * sk.bayWidth;
+      const bx1 = bx0 + sk.bayWidth;
+      const isOpen = SPEC.skylight.openBays.includes(b);
       if (!isOpen) {
         const gRuin = makeSkylightStripGeo(THREE, bx0, bx1, sk.zMin, sk.zMax, curbH - 0.04, 8, 2);
         addStatic(groupRuin, gRuin, 'glassDirty', {
-          hasUV2: false, castShadow: false, receiveShadow: false, glass: true, stateMask: 2,
+          hasUV2: false, castShadow: true, receiveShadow: false, glass: true, stateMask: 2,
         });
       } else {
         // Leave partial side panes on open bays (center shattered out cleanly between glazing bars)
-        const gSideN = makeSkylightStripGeo(THREE, bx0, bx1, sk.zMin, 9.18, curbH - 0.04, 3, 1);
+        const gSideN = makeSkylightStripGeo(THREE, bx0, bx1, sk.zMin, sk.northRemnantZ, curbH - 0.04, 3, 1);
         addStatic(groupRuin, gSideN, 'glassDirty', {
-          hasUV2: false, castShadow: false, receiveShadow: false, glass: true, stateMask: 2,
+          hasUV2: false, castShadow: true, receiveShadow: false, glass: true, stateMask: 2,
         });
       }
     }
@@ -1114,8 +1070,8 @@ export function buildArchitecture(THREE, mats) {
     // Interior North column pier (z = -0.03 .. +0.44: 3cm buried cleanly inside 68cm solid wall -> ZERO z-fighting at z=0, ZERO sky leak!)
     addBox(groupBoth, `col_N_${i}`, 0.48, colShaftH, 0.47, [cx, deckY + colShaftH * 0.5, 0.205], 'columnConcrete', 0.72);
     // Exterior light-tight structural pier backing behind wall (no UV2 -> zero exterior light bleed!)
-    const extPier = makeBeveledBoxCore(THREE, 0.58, springingY + 0.15, wallThick + 0.04);
-    extPier.translate(cx, (springingY + 0.15) * 0.5, -wallThick * 0.5 + 0.01);
+    const extPier = roundedBox(THREE, 0.58, springingY + 0.15, wallThick + 0.04);
+    extPier.translate(cx, (springingY + 0.15) * 0.5, -wallThick * 0.5 - 0.04);
     addStatic(groupBoth, extPier, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
 
     addBox(groupBoth, `colPlinth_N_${i}`, 0.58, 0.22, 0.50, [cx, deckY + 0.11, 0.25], 'columnConcrete', 0.38);
@@ -1128,7 +1084,7 @@ export function buildArchitecture(THREE, mats) {
     // Rear tie-wall connecting South column back to z=20.0
     addBox(groupBoth, `colTie_S_${i}`, 0.34, colTieH, 0.80, [cx, deckY + colTieH * 0.5, widthZ - 0.40], 'columnConcrete', 0.44);
     // UV2-BAKED Turquoise-tiled lower pilaster cladding around South ground-floor arcade bays (fixes dark right-side pilasters!)
-    addBox(groupBoth, `colTile_S_${i}`, 0.54, 3.55, 0.56, [cx, deckY + 1.775, widthZ - 0.96], 'pilasterTile', 0.62);
+    addBox(groupBoth, `colTile_S_${i}`, 0.54, 3.59, 0.56, [cx, deckY + 1.795, widthZ - 0.96], 'pilasterTile', 0.62);
     // Flared upper capital tying South column cleanly to South springing beam & arch rib
     addBox(groupBoth, `colCap1_S_${i}`, 0.58, 0.34, 0.90, [cx, springingY - 0.66, widthZ - 0.68], 'vaultRib', 0.44);
     addBox(groupBoth, `colCap2_S_${i}`, 0.64, 0.32, 1.15, [cx, springingY - 0.34, widthZ - 0.56], 'vaultRib', 0.44);
@@ -1206,58 +1162,58 @@ export function buildArchitecture(THREE, mats) {
       });
 
       // Recessed dark rubber gasket seal + steel perimeter sash frame at z = -0.40 .. -0.44
-      const gasketArch = new THREE.TorusGeometry(clearR + 0.015, 0.034, 8, 32, Math.PI);
+      const gasketArch = new THREE.TorusGeometry(clearR + 0.015, 0.034, 12, 64, Math.PI);
       gasketArch.translate(cx, spY, glazingZ + 0.025);
       addStatic(groupBoth, gasketArch, 'rubberTread', { hasUV2: false });
-      const steelArch = new THREE.TorusGeometry(clearR - 0.015, 0.042, 8, 32, Math.PI);
+      const steelArch = new THREE.TorusGeometry(clearR - 0.015, 0.042, 12, 64, Math.PI);
       steelArch.translate(cx, spY, glazingZ);
       addStatic(groupBoth, steelArch, 'steelFrame', { hasUV2: false });
 
       // Side jamb rubber gaskets + steel sash uprights
       const jambH = spY - sY;
       for (const sgn of [-1, 1]) {
-        const gJ = makeBeveledBoxCore(THREE, 0.042, jambH, 0.055);
+        const gJ = roundedBox(THREE, 0.042, jambH, 0.055);
         gJ.translate(cx + sgn * (clearR + 0.012), sY + jambH * 0.5, glazingZ + 0.025);
         addStatic(groupBoth, gJ, 'rubberTread', { hasUV2: false });
-        const sJ = makeBeveledBoxCore(THREE, 0.055, jambH, 0.085);
+        const sJ = roundedBox(THREE, 0.055, jambH, 0.085);
         sJ.translate(cx + sgn * (clearR - 0.018), sY + jambH * 0.5, glazingZ);
         addStatic(groupBoth, sJ, 'steelFrame', { hasUV2: false });
       }
       // Bottom sill gasket + steel sill bar
-      const gSill = makeBeveledBoxCore(THREE, clearR * 2.04, 0.042, 0.055);
+      const gSill = roundedBox(THREE, clearR * 2.04, 0.042, 0.055);
       gSill.translate(cx, sY + 0.022, glazingZ + 0.025);
       addStatic(groupBoth, gSill, 'rubberTread', { hasUV2: false });
-      const sSill = makeBeveledBoxCore(THREE, clearR * 2.0, 0.055, 0.085);
+      const sSill = roundedBox(THREE, clearR * 2.0, 0.055, 0.085);
       sSill.translate(cx, sY + 0.04, glazingZ);
       addStatic(groupBoth, sSill, 'steelFrame', { hasUV2: false });
 
       // Soviet-modernist steel mullions: horizontal arch springing transom + 2 lower horizontals + 2 vertical mullions + radial fanlight spokes!
       for (const my of [2.15, 3.12, spY]) {
         const th = Math.abs(my - spY) < 0.05 ? 0.068 : 0.045;
-        const hBar = makeBeveledBoxCore(THREE, clearR * 2.0, th, 0.08);
+        const hBar = roundedBox(THREE, clearR * 2.0, th, 0.08);
         hBar.translate(cx, my, glazingZ);
         addStatic(groupBoth, hBar, 'steelFrame', { hasUV2: false });
       }
       for (const dx of [-0.62, 0.62]) {
         const topArchY = spY + Math.sqrt(Math.max(0.05, clearR * clearR - dx * dx));
         const mh = topArchY - sY;
-        const vBar = makeBeveledBoxCore(THREE, 0.048, mh, 0.08);
+        const vBar = roundedBox(THREE, 0.048, mh, 0.08);
         vBar.translate(cx + dx, sY + mh * 0.5, glazingZ);
         addStatic(groupBoth, vBar, 'steelFrame', { hasUV2: false });
       }
       // Subtle center vertical mullion in lower half + arch keystone mullion
-      const cBar = makeBeveledBoxCore(THREE, 0.042, spY + clearR - sY, 0.075);
+      const cBar = roundedBox(THREE, 0.042, spY + clearR - sY, 0.075);
       cBar.translate(cx, 0.5 * (sY + spY + clearR), glazingZ);
       addStatic(groupBoth, cBar, 'steelFrame', { hasUV2: false });
       // Graceful inner semicircular fanlight arc at r = clearR * 0.52
-      const fanArc = new THREE.TorusGeometry(clearR * 0.52, 0.024, 6, 24, Math.PI);
+      const fanArc = new THREE.TorusGeometry(clearR * 0.52, 0.024, 12, 48, Math.PI);
       fanArc.translate(cx, spY, glazingZ);
       addStatic(groupBoth, fanArc, 'steelFrame', { hasUV2: false });
 
       // 1986 Intact clean arched glass pane
       const glassArchInUse = makeArchedGlassGeo(THREE, cx, sY, spY, clearR, glazingZ, 28);
       addStatic(groupInUse, glassArchInUse, 'glassClean', {
-        hasUV2: false, castShadow: false, receiveShadow: false, glass: true, stateMask: 1,
+        hasUV2: false, castShadow: true, receiveShadow: false, glass: true, stateMask: 1,
       });
 
       // Ruin: realistic fractured glass remnants clinging to arched steel bezel
@@ -1284,13 +1240,13 @@ export function buildArchitecture(THREE, mats) {
     addBox(groupBoth, 'north_dado_ledge', lengthX, 0.07, 0.09, [lengthX * 0.5, dadoTopY, 0.035], 'columnConcrete', 0.55, { geometryScale: [1, 0.06 / 0.07, 1] });
 
     // Solid upper plastered concrete North wall [dadoTopY=2.25 .. springingY=6.40] punched ONLY by 6 circular Ø3.6m holes!
-    const nUpperGeo = makeNorthSolidPortholeWallGeo(THREE, dadoTopY, springingY, 0.0, 1, 48);
+    const nUpperGeo = makeNorthSolidPortholeWallGeo(THREE, dadoTopY, springingY, 0.0, 1, 128);
     applyWorldBoxUV1(nUpperGeo, 0.35);
     reqPlanar(nUpperGeo, 'north_plaster', 36.0, springingY - dadoTopY, 1.40, (x, y) => [x, y]);
     addStatic(groupBoth, nUpperGeo, 'wallPlaster', { hasUV2: true });
 
     // Solid light-tight exterior North wall (z = -wallThick = -0.68) with exact 6 circular cutouts ONLY!
-    const nExtGeo = makeNorthSolidPortholeWallGeo(THREE, 0.0, springingY + 0.30, -wallThick, -1, 48);
+    const nExtGeo = makeNorthSolidPortholeWallGeo(THREE, 0.0, springingY + 0.30, -wallThick, -1, 128);
     addStatic(groupBoth, nExtGeo, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
 
     for (let i = 0; i < centersX.length; i++) {
@@ -1298,7 +1254,7 @@ export function buildArchitecture(THREE, mats) {
       const clearR = phR - 0.075; // 1.725m recessed glazing aperture inside 0.68m masonry reveal!
 
       // Sculpted deep 0.68m circular concrete reveal + splayed interior wall + 45° light-catching bevel + collar
-      const ringGeo = makePortholeRingAndReveal(THREE, cx, phY, phR, wallThick, 0.15, ringOuterR, 48);
+      const ringGeo = makePortholeRingAndReveal(THREE, cx, phY, phR, wallThick, 0.15, ringOuterR, 128);
       reqPlanar(ringGeo, `porthole_ring_${i}`, 12.5, 1.45, 0.98, (x, y, z, idx) => [
         ringGeo.attributes.uv.getX(idx),
         ringGeo.attributes.uv.getY(idx),
@@ -1306,12 +1262,12 @@ export function buildArchitecture(THREE, mats) {
       addStatic(groupBoth, ringGeo, 'portholeConcrete', { hasUV2: true });
 
       // Dark vulcanized rubber compression gasket ring seated deeply inside glazing rebate (z = -0.39)
-      const gasketGeo = new THREE.TorusGeometry(clearR + 0.015, 0.038, 8, 48);
+      const gasketGeo = new THREE.TorusGeometry(clearR + 0.015, 0.038, 14, 128);
       gasketGeo.translate(cx, phY, glazingZ + 0.03);
       addStatic(groupBoth, gasketGeo, 'rubberTread', { hasUV2: false });
 
       // Recessed circular steel sash frame hoop inside the deep masonry reveal (z = -0.42)
-      const frameGeo = new THREE.TorusGeometry(clearR - 0.02, 0.048, 8, 48);
+      const frameGeo = new THREE.TorusGeometry(clearR - 0.02, 0.048, 14, 128);
       frameGeo.translate(cx, phY, glazingZ);
       addStatic(groupBoth, frameGeo, 'steelFrame', { hasUV2: false });
 
@@ -1323,13 +1279,13 @@ export function buildArchitecture(THREE, mats) {
       // Clean vertical & subtle horizontal steel mullions strictly INSIDE recessed circular porthole
       for (const dx of [-0.76, 0.0, 0.76]) {
         const h = 2.0 * Math.sqrt(Math.max(0.05, (clearR - 0.02) ** 2 - dx * dx));
-        const mGeo = makeBeveledBoxCore(THREE, 0.048, h, 0.082, 0.008);
+        const mGeo = roundedBox(THREE, 0.048, h, 0.082, 0.008);
         mGeo.translate(cx + dx, phY, glazingZ);
         addStatic(groupBoth, mGeo, 'steelFrame', { hasUV2: false });
       }
       for (const dy of [-0.52, 0.52]) {
         const w = 2.0 * Math.sqrt(Math.max(0.05, (clearR - 0.02) ** 2 - dy * dy));
-        const mGeo = makeBeveledBoxCore(THREE, w, 0.042, 0.074, 0.008);
+        const mGeo = roundedBox(THREE, w, 0.042, 0.074, 0.008);
         mGeo.translate(cx, phY + dy, glazingZ);
         addStatic(groupBoth, mGeo, 'steelFrame', { hasUV2: false });
       }
@@ -1338,7 +1294,7 @@ export function buildArchitecture(THREE, mats) {
       const glassInUseGeo = new THREE.CircleGeometry(clearR - 0.02, 48);
       glassInUseGeo.translate(cx, phY, glazingZ);
       addStatic(groupInUse, glassInUseGeo, 'glassClean', {
-        hasUV2: false, castShadow: false, receiveShadow: false, glass: true, stateMask: 1,
+        hasUV2: false, castShadow: true, receiveShadow: false, glass: true, stateMask: 1,
       });
 
       // Ruin: realistic fractured glass remnants clinging to deeply recessed circular porthole frame
@@ -1356,18 +1312,18 @@ export function buildArchitecture(THREE, mats) {
     const finCount = 14;
     for (let f = 0; f < finCount; f++) {
       const fx = cx - radW * 0.5 + (f / (finCount - 1)) * radW;
-      const finGeo = makeBeveledBoxCore(THREE, 0.055, 0.52, 0.13, 0.011);
+      const finGeo = roundedBox(THREE, 0.055, 0.52, 0.13, 0.011);
       finGeo.translate(fx, 0.70, 0.12);
       addStatic(groupBoth, finGeo, 'radiatorMetal', { hasUV2: false });
     }
     for (const py of [0.48, 0.92]) {
-      const pipeGeo = makeBeveledCylinder(THREE, 0.022, 0.022, radW + 0.16, 8);
+      const pipeGeo = roundedCylinder(THREE, 0.022, 0.022, radW + 0.16, 8);
       pipeGeo.rotateZ(Math.PI * 0.5);
       pipeGeo.translate(cx, py, 0.12);
       addStatic(groupBoth, pipeGeo, 'radiatorMetal', { hasUV2: false });
     }
     for (const bx of [cx - radW * 0.42, cx + radW * 0.42]) {
-      const brk = makeBeveledBoxCore(THREE, 0.04, 0.05, 0.16, 0.006);
+      const brk = roundedBox(THREE, 0.04, 0.05, 0.16, 0.006);
       brk.translate(bx, 0.86, 0.07);
       addStatic(groupBoth, brk, 'steelFrame', { hasUV2: false });
     }
@@ -1379,10 +1335,8 @@ export function buildArchitecture(THREE, mats) {
   }
 
   // Two orange/white Soviet lifebuoys hung on north piers (concept v4!)
-  for (const lbx of [12.6, 23.4]) {
-    const buoy = new THREE.TorusGeometry(0.30, 0.075, 10, 22);
-    buoy.translate(lbx, 1.82, 0.48);
-    addStatic(groupBoth, buoy, 'lifeguardRed', { hasUV2: false });
+  for (const lbx of [12.6,23.4]) {
+    buildRescueRing(THREE,lbx,(geo,key,hasUV2=false)=>addStatic(groupBoth,geo,key,{hasUV2}),packer,pendingUV2);
   }
 
   // =========================================================================
@@ -1437,9 +1391,12 @@ export function buildArchitecture(THREE, mats) {
   addStatic(groupBoth, sHighGeo, 'wallPlaster', { hasUV2: true });
 
   // South exterior light-tight backwall moved behind the 8.2m deep corridors (z = widthZ + 8.50) so corridors are unobstructed!
-  const sExtGeo = new THREE.PlaneGeometry(lengthX + wallThick * 2, springingY + 0.5);
-  sExtGeo.translate(lengthX * 0.5, (springingY + 0.5) * 0.5, widthZ + 8.50);
-  addStatic(groupBoth, sExtGeo, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
+  // Keep the annex window open to the exterior sky.
+  for (const [lo,hi] of [[-wallThick,3.02],[5.98,11.5],[17.1,24.62],[27.58,lengthX+wallThick]]) {
+    const back = new THREE.PlaneGeometry(hi-lo,springingY+0.5);
+    back.translate((lo+hi)/2,(springingY+0.5)/2,widthZ+8.50);
+    addStatic(groupBoth,back,'exteriorConcrete',{hasUV2:false,receiveShadow:false});
+  }
 
   // Continuous cantilevered South Gallery Slab (y = 3.88..4.22, z = 18.68..20.0 — matches concept v4!)
   addBox(groupBoth, 'south_gallery_slab', 33.0, 0.34, 1.34, [18.0, 4.05, widthZ - 0.67], 'columnConcrete', 0.85);
@@ -1447,7 +1404,7 @@ export function buildArchitecture(THREE, mats) {
   addBox(groupBoth, 'south_gallery_header', 33.0, 0.55, 0.38, [18.0, springingY - 0.45, widthZ - 1.05], 'vaultRib', 0.60);
 
   // Gallery tubular steel handrail (y = 5.18, z = 18.74) + vertical posts
-  const galRailGeo = makeBeveledCylinder(THREE, 0.026, 0.026, 32.8, 8);
+  const galRailGeo = roundedCylinder(THREE, 0.026, 0.026, 32.8, 8);
   galRailGeo.rotateZ(Math.PI * 0.5);
   galRailGeo.translate(18.0, 5.18, widthZ - 1.24);
   addStatic(groupBoth, galRailGeo, 'steelChrome', { hasUV2: false });
@@ -1455,7 +1412,7 @@ export function buildArchitecture(THREE, mats) {
   galMidGeo.translate(0, -0.44, 0);
   addStatic(groupBoth, galMidGeo, 'steelChrome', { hasUV2: false });
   for (let gx = 2.0; gx <= 34.0; gx += 2.0) {
-    const post = makeBeveledCylinder(THREE, 0.020, 0.020, 0.96, 6);
+    const post = roundedCylinder(THREE, 0.020, 0.020, 0.96, 6);
     post.translate(gx, 4.70, widthZ - 1.24);
     addStatic(groupBoth, post, 'steelChrome', { hasUV2: false });
   }
@@ -1467,6 +1424,82 @@ export function buildArchitecture(THREE, mats) {
 
     if (!doorBays.includes(i)) continue;
 
+    // Set a solid sill into the threshold and return masonry around
+    // both jambs. They overlap the bevels without a coplanar face.
+    const seal=(x,y,z,w,h,d,key='columnConcrete')=>{
+      const g=roundedBox(THREE,w,h,d);g.translate(x,y,z);
+      addStatic(groupBoth,g,key,{hasUV2:false});
+    };
+    const left=i===2?11.48:cx-1.50, right=i===2?17.12:cx+1.50;
+    for(const [a,b] of [[left,cx-doorHalfW],[cx+doorHalfW,right]])
+      seal((a+b)/2,1.8,20.055,b-a,3.02,.09);
+    seal(cx,deckY+doorH+.26,20.055,doorHalfW*2,.52,.09);
+    seal(cx,deckY-.033,20,2.14,.07,.14,'steelFrame');
+    if (i === 2) {
+      // Keep concrete 30 mm behind the glaze, including at the bevels.
+      for(const x of [11.43,17.17])seal(x,1.80,24.16,.08,3.08,8.24);
+      for(const x of [11.51,17.09])seal(x,1.80,24,.10,3.04,.12,'wallTile');
+      // Offset doorway between the changing room and the wash room.
+      // Solid roof strips leave a narrow slot above the rear wash bench.
+      let n = 0;
+      const block = (x,y,z,w,h,d,m='wallPlaster') =>
+        addBox(groupBoth, 'annex_'+n++, w,h,d,[x,y,z],m,
+          Math.max(w*h,w*d,h*d)>2 ? 1.38 : 0.88);
+      block(14.3,0.22,24.1,5.6,0.16,8.2,'deckTile');
+      for (const x of [11.43,17.17]) block(x,1.8,24.12,0.14,3,8.16,'wallTile');
+      block(13,1.8,28.25,3,3,0.10);
+      block(16.9,1.8,28.25,0.4,3,0.10);
+      block(15.6,0.75,28.25,2.2,0.9,0.10);
+      block(15.6,3.08,28.25,2.2,0.44,0.10);
+      for(const x of [15.05,15.6,16.15]) block(x,2.03,28.25,0.045,1.66,0.10,'steelFrame');
+      block(15.6,2.33,28.25,2.2,0.04,0.1,'steelFrame');
+      const rear = new THREE.PlaneGeometry(2.2,1.66);
+      rear.rotateY(Math.PI); rear.translate(15.6,2.03,28.27);
+      addStatic(groupBoth,rear,'frostedGlass',{glass:true,castShadow:false});
+      // A bent locker door in front of the daylight opening.
+      block(15.22,1.36,26.05,0.09,2.12,0.68,'steelFrame');
+      block(15.22,1.33,25.66,0.045,0.35,0.10,'steelChrome');
+      block(12.2,1.8,24,1.4,3,0.16,'wallTile');
+      block(15.65,1.8,24,2.9,3,0.16,'wallTile');
+      block(13.55,2.91,24,1.30,0.78,0.16);
+      // A high band of daylight behind the privacy screen.
+      for(const [i,[x,z,w,d]] of SPEC.annexRoof.slabs.entries())
+        block(x,3.4,z,w,.2,d,i>=5?'wallPlaster':'vaultConcrete');
+      for (const x of [13.2,14.3,15.4]) block(x,3.36,26.48,0.055,0.12,0.76,'steelFrame');
+      // The privacy screen shields a changing bench and coat pegs.
+      block(12.5,0.76,22.1,0.1,0.92,2.4,'pilasterTile');
+      for (const z of [20.92,22.1,23.28]) block(12.5,1.94,z,0.065,1.52,0.065,'steelFrame');
+      block(12.5,2.7,22.1,0.08,0.06,2.42,'steelFrame');
+      const pane = new THREE.PlaneGeometry(2.36,1.48);
+      pane.rotateY(Math.PI/2); pane.translate(12.5,1.95,22.1);
+      addStatic(groupBoth,pane,'reededGlass',{hasUV2:false,glass:true,castShadow:false});
+      block(11.76,0.76,22.12,0.49,0.09,1.66,'pilasterTile');
+      for(const z of [21.5,22.74]) block(11.76,0.51,z,0.34,0.42,0.13,'columnConcrete');
+      for(const z of [21.45,21.90,22.35,22.8]){
+        block(11.59,1.92,z,0.18,0.035,0.035,'steelChrome');
+        block(11.68,1.96,z,0.03,0.09,0.03,'steelChrome');
+      }
+      for (let j=0;j<4;j++) {
+        const x=14.6+j*0.57;
+        block(x,1.31,23.64,.55,2.02,.54,'lockerEnamel');
+        for(const y of [.56,1.31,2.06]) block(x+.25,y,23.356,.034,.10,.032,'steelFrame');
+        block(x-.17,1.25,23.357,.083,.29,.024,'steelFrame');
+        for (let k=0;k<3;k++){
+          block(x,2.02+k*.065,23.367,.33,.021,.012,'doorDark');
+          const hood=roundedBox(THREE,.35,.012,.046,.003);
+          hood.rotateX(-.31); hood.translate(x,2.034+k*.065,23.352);
+          addStatic(groupBoth,hood,'lockerEnamel',{hasUV2:false});
+        }
+        block(x-0.17,1.25,23.33,0.035,0.22,0.07,'steelChrome');
+      }
+      block(15.8,0.79,27.78,2.45,0.12,0.62,'wallTile');
+      for(const x of [14.81,16.77]) block(x,0.52,27.78,0.14,0.44,0.46,'columnConcrete');
+      const hardware=(geometry,x,y,z,key='steelChrome')=>{
+        geometry.translate(x,y,z);
+        addStatic(groupBoth,geometry,key,{hasUV2:false});
+      };
+      addShowers(THREE,hardware);
+    } else {
     // 1. Real 8.2m-deep, 2.96m-wide 3D perspective changing-room corridor behind each portal (z = 20.0 .. 28.2)
     //    Wide enough that oblique sightlines from Cameras A, B, and C all see deep vanishing-point geometry!
     const corrDepth = 8.20;
@@ -1475,19 +1508,29 @@ export function buildArchitecture(THREE, mats) {
     const corrZ0 = widthZ;
     const corrZMid = corrZ0 + corrDepth * 0.5;
 
+    // Thin interior finishes sit on continuous masonry. Return it
+    // around the rear jambs without covering the window.
+    seal(cx,deckY-.069,24.09,3.18,.13,8.36);
+    seal(cx,deckY+corrH+.068,24.09,3.18,.13,8.36);
+    for(const sign of [-1,1]){
+      seal(cx+sign*1.548,1.74,24.155,.13,3.1,8.23);
+      seal(cx+sign*1.188,1.74,28.27,.65,3.1,.13);
+    }
     // Corridor floor (deck tiles receding in perspective, catching far window backlight!)
     const cFlr = new THREE.PlaneGeometry(corrHalfW * 2.0, corrDepth);
     cFlr.rotateX(-Math.PI * 0.5);
     cFlr.translate(cx, deckY, corrZMid);
     applyWorldBoxUV1(cFlr, 0.5);
-    addStatic(groupBoth, cFlr, 'deckTile', { hasUV2: false });
+    reqPlanar(cFlr, `corr_${i}_cFlr`, corrHalfW*2, corrDepth, 0.85, (x,y,z)=>[x,z]);
+    addStatic(groupBoth, cFlr, 'deckTile', { hasUV2: true });
 
     // Corridor ceiling
     const cCeil = new THREE.PlaneGeometry(corrHalfW * 2.0, corrDepth);
     cCeil.rotateX(Math.PI * 0.5);
     cCeil.translate(cx, deckY + corrH, corrZMid);
     applyWorldBoxUV1(cCeil, 0.35);
-    addStatic(groupBoth, cCeil, 'vaultConcrete', { hasUV2: false });
+    reqPlanar(cCeil, `corr_${i}_cCeil`, corrHalfW*2, corrDepth, 0.85, (x,y,z)=>[x,z]);
+    addStatic(groupBoth, cCeil, 'vaultConcrete', { hasUV2: true });
 
     // Corridor left & right tiled lower dado + upper plaster walls + 2 recessed dark changing-room side alcoves
     for (const sgn of [-1, 1]) {
@@ -1497,32 +1540,37 @@ export function buildArchitecture(THREE, mats) {
       wLow.rotateY(rotY);
       wLow.translate(wx, deckY + 0.925, corrZMid);
       applyWorldBoxUV1(wLow, 0.5);
-      addStatic(groupBoth, wLow, 'wallTile', { hasUV2: false });
+      reqPlanar(wLow, `corr_${i}_wLow_${sgn}`, corrDepth, 1.85, 0.85, (x,y,z)=>[z,y]);
+    addStatic(groupBoth, wLow, 'wallTile', { hasUV2: true });
 
       const wUp = new THREE.PlaneGeometry(corrDepth, corrH - 1.85);
       wUp.rotateY(rotY);
       wUp.translate(wx, deckY + 1.85 + (corrH - 1.85) * 0.5, corrZMid);
       applyWorldBoxUV1(wUp, 0.35);
-      addStatic(groupBoth, wUp, 'wallPlaster', { hasUV2: false });
+      reqPlanar(wUp, `corr_${i}_wUp_${sgn}`, corrDepth, corrH-1.85, 0.85, (x,y,z)=>[z,y]);
+    addStatic(groupBoth, wUp, 'wallPlaster', { hasUV2: true });
 
-      // Side changing-room doorway silhouettes along corridor walls (unmistakable 3D perspective cues!)
-      for (const alcZ of [2.45, 5.75]) {
-        const alc = makeBeveledBoxCore(THREE, 0.08, 2.08, 1.04, 0.010);
-        alc.translate(wx - sgn * 0.04, deckY + 1.04, corrZ0 + alcZ);
-        addStatic(groupBoth, alc, 'doorDark', { hasUV2: false });
-        const trimT = makeBeveledBoxCore(THREE, 0.12, 0.09, 1.16, 0.008);
-        trimT.translate(wx - sgn * 0.05, deckY + 2.11, corrZ0 + alcZ);
-        addStatic(groupBoth, trimT, 'steelFrame', { hasUV2: false });
+      // A wall-mounted coat rail has no implied room behind the tiles.
+      for (const dz of [2.45,5.75]) {
+        const rail=roundedBox(THREE,0.055,0.13,1.16);
+        rail.translate(wx-sgn*0.028,1.93,corrZ0+dz);
+        addStatic(groupBoth,rail,'steelFrame',{hasUV2:false});
+        for(const offset of [-0.38,0,0.38]) {
+          const hook=roundedBox(THREE,0.15,0.026,0.026);
+          hook.rotateZ(-sgn*0.38);
+          hook.translate(wx-sgn*0.115,1.96,corrZ0+dz+offset);
+          addStatic(groupBoth,hook,'steelChrome',{hasUV2:false});
+        }
       }
     }
 
     // 4 bold receding structural concrete portal ribs & pilasters down the 8.2m corridor (strong vanishing-point rhythm!)
     for (const dz of [1.6, 3.3, 5.0, 6.7]) {
-      const bm = makeBeveledBoxCore(THREE, corrHalfW * 2.0, 0.30, 0.24, 0.014);
+      const bm = roundedBox(THREE, corrHalfW * 2.0, 0.30, 0.24, 0.014);
       bm.translate(cx, deckY + corrH - 0.15, corrZ0 + dz);
       addStatic(groupBoth, bm, 'columnConcrete', { hasUV2: false });
       for (const sgn of [-1, 1]) {
-        const pil = makeBeveledBoxCore(THREE, 0.22, corrH - 0.22, 0.22, 0.012);
+        const pil = roundedBox(THREE, 0.22, corrH - 0.22, 0.22, 0.012);
         pil.translate(cx + sgn * (corrHalfW - 0.11), deckY + (corrH - 0.22) * 0.5, corrZ0 + dz);
         addStatic(groupBoth, pil, 'pilasterTile', { hasUV2: false });
       }
@@ -1530,51 +1578,58 @@ export function buildArchitecture(THREE, mats) {
 
     // 3 receding corridor ceiling bulkhead lamps (glowing softly in 1986, dark OFF in Ruin)
     for (const dz of [2.45, 4.15, 5.85]) {
-      const fix = makeBeveledBoxCore(THREE, 0.42, 0.09, 0.22, 0.010);
+      const fix = roundedBox(THREE, 0.42, 0.09, 0.22, 0.010);
       fix.translate(cx, deckY + corrH - 0.05, corrZ0 + dz);
       addStatic(groupBoth, fix, 'lampGlobe', { hasUV2: false, castShadow: false });
     }
 
-    // Corridor far end wall + bright distant frosted South exterior window (strong luminous vanishing-point depth!)
-    const cEnd = new THREE.PlaneGeometry(corrHalfW * 2.0, corrH);
-    cEnd.rotateY(Math.PI);
-    cEnd.translate(cx, deckY + corrH * 0.5, corrZ0 + corrDepth);
-    applyWorldBoxUV1(cEnd, 0.35);
-    addStatic(groupBoth, cEnd, 'wallPlaster', { hasUV2: false });
-
-    const cFarWin = new THREE.PlaneGeometry(1.72, 1.62);
-    cFarWin.rotateY(Math.PI);
-    cFarWin.translate(cx, deckY + 1.56, corrZ0 + corrDepth - 0.03);
-    addStatic(groupBoth, cFarWin, 'corridorFarWindow', { hasUV2: false, castShadow: false });
+    // Open the rear wall between the jambs instead of painting a lit pane.
+    const rearZ = corrZ0+corrDepth;
+    let rearIndex=0;
+    for (const [off,base,w,h] of [[-1.17,0,0.62,corrH],[1.17,0,0.62,corrH],
+      [0,0,1.72,0.75],[0,2.37,1.72,corrH-2.37]]) {
+      const wall = new THREE.PlaneGeometry(w,h);
+      wall.rotateY(Math.PI);
+      wall.translate(cx+off,deckY+base+h/2,rearZ);
+      applyWorldBoxUV1(wall,0.35);
+      reqPlanar(wall,`rear_${i}_${rearIndex++}`,w,h,0.8,(x,y)=>[x,y]);
+      addStatic(groupBoth,wall,'wallPlaster',{hasUV2:true});
+    }
+    const pane = new THREE.PlaneGeometry(1.72,1.62);
+    pane.rotateY(Math.PI);
+    pane.translate(cx,deckY+1.56,rearZ);
+    addStatic(groupBoth,pane,'glassClean',{hasUV2:false,glass:true,castShadow:false});
     // Mullion cross over far corridor window so perspective reads crisply
-    const fwV = makeBeveledBoxCore(THREE, 0.05, 1.64, 0.06, 0.006);
+    const fwV = roundedBox(THREE, 0.05, 1.64, 0.06, 0.006);
     fwV.translate(cx, deckY + 1.56, corrZ0 + corrDepth - 0.05);
     addStatic(groupBoth, fwV, 'steelFrame', { hasUV2: false, castShadow: false });
-    const fwH = makeBeveledBoxCore(THREE, 1.74, 0.05, 0.06, 0.006);
+    const fwH = roundedBox(THREE, 1.74, 0.05, 0.06, 0.006);
     fwH.translate(cx, deckY + 1.64, corrZ0 + corrDepth - 0.05);
     addStatic(groupBoth, fwH, 'steelFrame', { hasUV2: false, castShadow: false });
 
+    }
     // 2. Crisp beveled Soviet steel/timber double-door outer jambs & transom head (embedded cleanly into South wall!)
     for (const dx of [-1.04, 1.04]) {
-      const fr = makeBeveledBoxCore(THREE, 0.08, doorH + 0.08, 0.28, 0.012);
+      const fr = roundedBox(THREE, 0.08, doorH + 0.08, 0.28, 0.012);
       fr.translate(cx + dx, deckY + (doorH + 0.08) * 0.5, widthZ + 0.02);
       addStatic(groupBoth, fr, 'steelFrame', { hasUV2: false });
     }
     for (const dy of [1.98, doorH + 0.04]) {
-      const tr = makeBeveledBoxCore(THREE, 2.16, 0.08, 0.28, 0.012);
+      const tr = roundedBox(THREE, 2.16, 0.08, 0.28, 0.012);
       tr.translate(cx, deckY + dy, widthZ + 0.02);
       addStatic(groupBoth, tr, 'steelFrame', { hasUV2: false });
     }
 
     // 3. 1986 IN-USE: Closed clean double doors with lower 0.68m kickplates + clear architectural glass revealing 8.2m corridor!
-    const midMullInUse = makeBeveledBoxCore(THREE, 0.07, 1.98, 0.14, 0.010);
+    if (i !== 2) {
+    const midMullInUse = roundedBox(THREE, 0.07, 1.98, 0.14, 0.010);
     midMullInUse.translate(cx, deckY + 0.99, widthZ + 0.02);
     addStatic(groupInUse, midMullInUse, 'steelFrame', { hasUV2: false, stateMask: 1 });
-    const midBarInUse = makeBeveledBoxCore(THREE, 2.02, 0.07, 0.12, 0.010);
+    const midBarInUse = roundedBox(THREE, 2.02, 0.07, 0.12, 0.010);
     midBarInUse.translate(cx, deckY + 0.68, widthZ + 0.02);
     addStatic(groupInUse, midBarInUse, 'steelFrame', { hasUV2: false, stateMask: 1 });
     for (const side of [-0.51, 0.51]) {
-      const kick = makeBeveledBoxCore(THREE, 0.94, 0.64, 0.05, 0.008);
+      const kick = roundedBox(THREE, 0.94, 0.64, 0.05, 0.008);
       kick.translate(cx + side, deckY + 0.32, widthZ + 0.02);
       addStatic(groupInUse, kick, 'steelFrame', { hasUV2: false, stateMask: 1 });
     }
@@ -1583,36 +1638,39 @@ export function buildArchitecture(THREE, mats) {
     upperGlass.translate(cx, deckY + 0.70 + (doorH - 0.70) * 0.5, widthZ + 0.02);
     addStatic(groupInUse, upperGlass, 'vestibuleDoor', { hasUV2: false, castShadow: false, stateMask: 1 });
 
+    }
     // 4. RUIN: Left leaf closed with shattered glass corner shards; Right leaf swung AJAR inward (+42 deg) into corridor!
     //    Reveals the deep receding tiled corridor, portal ribs, and backlit far window directly! (INTERVENE #47!)
-    const leftStileR = makeBeveledBoxCore(THREE, 0.06, 1.96, 0.10, 0.008);
+    if (i !== 2) {
+    const leftStileR = roundedBox(THREE, 0.06, 1.96, 0.10, 0.008);
     leftStileR.translate(cx - 0.03, deckY + 0.98, widthZ + 0.02);
     addStatic(groupRuin, leftStileR, 'steelFrame', { hasUV2: false, stateMask: 2 });
-    const leftBarR = makeBeveledBoxCore(THREE, 0.98, 0.07, 0.10, 0.008);
+    const leftBarR = roundedBox(THREE, 0.98, 0.07, 0.10, 0.008);
     leftBarR.translate(cx - 0.51, deckY + 0.68, widthZ + 0.02);
     addStatic(groupRuin, leftBarR, 'steelFrame', { hasUV2: false, stateMask: 2 });
-    const leftKickR = makeBeveledBoxCore(THREE, 0.94, 0.64, 0.05, 0.008);
+    const leftKickR = roundedBox(THREE, 0.94, 0.64, 0.05, 0.008);
     leftKickR.translate(cx - 0.51, deckY + 0.32, widthZ + 0.02);
     addStatic(groupRuin, leftKickR, 'steelFrame', { hasUV2: false, stateMask: 2 });
 
     // Right Ruin door leaf pivoted inward around hinge at (cx + 1.00, widthZ + 0.04) by +42 deg into corridor!
-    const ajarAng = 0.74;
+    }
+    const ajarAng = i === 0 ? 0.31 : i === 2 ? 1.53 : 0.93;
     const placeAjar = (g) => {
       g.translate(-0.49, 0, 0);
-      g.rotateY(-ajarAng);
+      g.rotateY(ajarAng);
       g.translate(cx + 1.00, 0, widthZ + 0.04);
       return g;
     };
-    const rKick = makeBeveledBoxCore(THREE, 0.94, 0.64, 0.05, 0.008);
+    const rKick = roundedBox(THREE, 0.94, 0.64, 0.05, 0.008);
     rKick.translate(0, deckY + 0.32, 0);
     addStatic(groupRuin, placeAjar(rKick), 'steelFrame', { hasUV2: false, stateMask: 2 });
-    const rStileInner = makeBeveledBoxCore(THREE, 0.06, 1.94, 0.07, 0.008);
+    const rStileInner = roundedBox(THREE, 0.06, 1.94, 0.07, 0.008);
     rStileInner.translate(-0.46, deckY + 0.97, 0);
     addStatic(groupRuin, placeAjar(rStileInner), 'steelFrame', { hasUV2: false, stateMask: 2 });
-    const rTopRail = makeBeveledBoxCore(THREE, 0.96, 0.07, 0.07, 0.008);
+    const rTopRail = roundedBox(THREE, 0.96, 0.07, 0.07, 0.008);
     rTopRail.translate(0, deckY + 1.91, 0);
     addStatic(groupRuin, placeAjar(rTopRail), 'steelFrame', { hasUV2: false, stateMask: 2 });
-    const rMidRail = makeBeveledBoxCore(THREE, 0.96, 0.07, 0.07, 0.008);
+    const rMidRail = roundedBox(THREE, 0.96, 0.07, 0.07, 0.008);
     rMidRail.translate(0, deckY + 0.68, 0);
     addStatic(groupRuin, placeAjar(rMidRail), 'steelFrame', { hasUV2: false, stateMask: 2 });
 
@@ -1625,11 +1683,16 @@ export function buildArchitecture(THREE, mats) {
       shardNorm.push(0, 0, -1, 0, 0, -1, 0, 0, -1);
     };
     const yBot = deckY + 0.72, yMid = deckY + 1.94, yTop = deckY + doorH;
+    if (i !== 2) {
     pushShard(cx - 0.99, yMid, cx - 0.56, yMid, cx - 0.99, yMid - 0.44);
     pushShard(cx - 0.99, yBot, cx - 0.60, yBot, cx - 0.99, yBot + 0.36);
     pushShard(cx - 0.06, yBot, cx - 0.40, yBot, cx - 0.06, yBot + 0.28);
     pushShard(cx - 0.99, yTop, cx - 0.48, yTop, cx - 0.99, yMid + 0.14);
     pushShard(cx + 0.99, yTop, cx + 0.52, yTop, cx + 0.99, yMid + 0.18);
+    } else {
+      pushShard(cx-0.98,yTop,cx-0.63,yTop,cx-0.95,yTop-0.36);
+    }
+    if (i===0) pushShard(cx-0.96,yBot,cx-0.06,yBot,cx-0.92,yMid);
     const brokenDoorGeo = new THREE.BufferGeometry();
     brokenDoorGeo.setAttribute('position', new THREE.Float32BufferAttribute(shardPos, 3));
     brokenDoorGeo.setAttribute('normal', new THREE.Float32BufferAttribute(shardNorm, 3));
@@ -1665,6 +1728,27 @@ export function buildArchitecture(THREE, mats) {
   // NE Wall Details from concept v4: recessed passage doorway + ventilation grille + wall clock
   addBox(groupBoth, 'east_ne_door', 0.14, 2.15, 1.35, [lengthX - 0.07, deckY + 1.075, 1.40], 'doorDark', 0.3);
   addBox(groupBoth, 'east_ne_vent', 0.08, 0.72, 0.72, [lengthX - 0.05, 3.65, 1.45], 'steelFrame', 0.2);
+  // Service entrance, hardware and the exhaust louvre.
+  function servicePart(x,y,z,w,h,d,key='steelFrame',angle=0){
+    const g=roundedBox(THREE,w,h,d,Math.min(.005,w*.2,h*.2,d*.2));
+    g.rotateZ(angle);g.translate(lengthX-x,y,z);
+    applyWorldBoxUV1(g,.5);
+    addStatic(groupBoth,g,key,{hasUV2:false});
+  }
+  for(const side of [-1,1]){
+    servicePart(.155,1.39,1.4+side*.65,.062,2.18,.062);
+    servicePart(.112,3.65,1.45+side*.344,.065,.72,.035);
+    servicePart(.112,3.65+side*.34,1.45,.065,.04,.67);
+  }
+  servicePart(.155,2.46,1.4,.062,.065,1.36);
+  servicePart(.152,1.33,1.9,.035,.21,.064,'steelChrome');
+  servicePart(.196,1.37,1.9,.08,.027,.027,'steelChrome');
+  servicePart(.23,1.37,1.83,.03,.03,.16,'steelChrome');
+  servicePart(.151,.425,1.4,.024,.19,1.19,'steelChrome');
+  for(const y of [.58,1.4,2.21])servicePart(.19,y,.79,.024,.12,.025,'steelChrome');
+  servicePart(.10,3.65,1.45,.016,.64,.65,'doorDark');
+  for(let j=0;j<10;j++)servicePart(.146,3.36+j*.064,1.45,.084,.014,.65,'steelFrame',.55);
+
 
   // East wall exterior blocker (48 segs + 0.24m arch overhang into outer vault shell -> zero seam ticks!)
   const eExtGeo = makeArchedWallGeo(THREE, lengthX + wallThick, -wallThick, widthZ + wallThick, 0, 1, 48, 0.24);
@@ -1692,43 +1776,24 @@ export function buildArchitecture(THREE, mats) {
   addBox(groupBoth, 'west_door', 0.08, 2.60, 2.76, [0.06, deckY + 1.30, 10.0], 'doorDark', 0.35);
   // Double-door vertical center stile, transom bar & twin stainless push bars
   for (const dz of [-1.32, 0.0, 1.32]) {
-    const wf = makeBeveledBoxCore(THREE, 0.12, 2.64, 0.08, 0.010);
+    const wf = roundedBox(THREE, 0.12, 2.64, 0.08, 0.010);
     wf.translate(0.11, deckY + 1.32, 10.0 + dz);
     addStatic(groupBoth, wf, 'steelFrame', { hasUV2: false });
   }
   for (const dy of [0.95, 2.02, 2.62]) {
-    const wt = makeBeveledBoxCore(THREE, 0.12, 0.08, 2.72, 0.010);
+    const wt = roundedBox(THREE, 0.12, 0.08, 2.72, 0.010);
     wt.translate(0.11, deckY + dy, 10.0);
     addStatic(groupBoth, wt, 'steelFrame', { hasUV2: false });
   }
   for (const side of [-0.18, 0.18]) {
-    const hdl = makeBeveledCylinder(THREE, 0.014, 0.014, 0.38, 6);
+    const hdl = roundedCylinder(THREE, 0.014, 0.014, 0.38, 6);
     hdl.translate(0.18, deckY + 1.12, 10.0 + side);
     addStatic(groupBoth, hdl, 'steelChrome', { hasUV2: false });
   }
   // West tiled dado cap cornice (y = 3.00m) + classic Pripyat Lazurny round wall clock housing above entrance (Cam C anchor!)
   addBox(groupBoth, 'west_dado_cap', 0.14, 0.11, widthZ - 0.6, [0.06, 3.04, widthZ * 0.5], 'columnConcrete', 0.35);
-  const wClockRim = makeBeveledCylinder(THREE, 0.54, 0.56, 0.12, 24);
-  wClockRim.rotateZ(Math.PI * 0.5);
-  wClockRim.translate(0.08, 5.55, 10.0);
-  addStatic(groupBoth, wClockRim, 'steelFrame', { hasUV2: false });
-  const wClockFace = makeBeveledCylinder(THREE, 0.48, 0.48, 0.04, 24);
-  wClockFace.rotateZ(Math.PI * 0.5);
-  wClockFace.translate(0.13, 5.55, 10.0);
-  addStatic(groupInUse, wClockFace, 'vaultConcrete', { hasUV2: false, stateMask: 1 });
-  const wClockFaceRuin = wClockFace.clone();
-  addStatic(groupRuin, wClockFaceRuin, 'doorDark', { hasUV2: false, stateMask: 2 });
-  // Clock hands (1986 morning 07:20; Ruin drooping/missing minute hand)
-  const wHandH = makeBeveledBoxCore(THREE, 0.03, 0.24, 0.03, 0.005);
-  wHandH.translate(0, 0.10, 0);
-  wHandH.rotateX(2.4);
-  wHandH.translate(0.16, 5.55, 10.0);
-  addStatic(groupBoth, wHandH, 'steelFrame', { hasUV2: false });
-  const wHandM = makeBeveledBoxCore(THREE, 0.03, 0.36, 0.025, 0.005);
-  wHandM.translate(0, 0.16, 0);
-  wHandM.rotateX(-1.05);
-  wHandM.translate(0.165, 5.55, 10.0);
-  addStatic(groupInUse, wHandM, 'steelFrame', { hasUV2: false, stateMask: 1 });
+  addClock(THREE,(g,key,stateMask)=>addStatic(stateMask===3?groupBoth:stateMask===1?groupInUse:groupRuin,
+    g,key,{stateMask,glass:key==='clockGlass',castShadow:key!=='clockGlass'}));
 
   const wExtGeo = makeArchedWallGeo(THREE, -wallThick, -wallThick, widthZ + wallThick, 0, -1, 48, 0.24);
   addStatic(groupBoth, wExtGeo, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
@@ -1756,17 +1821,22 @@ export function buildArchitecture(THREE, mats) {
     const geo = new THREE.PlaneGeometry(w, d);
     geo.rotateX(-Math.PI * 0.5);
     geo.translate(cx, deckY + 0.004, cz);
-    applyWorldBoxUV1(geo, 2.0);
+    const uv=geo.attributes.uv;
+    const repeats=Math.round(Math.max(w,d)/.48);
+    for(let i=0;i<uv.count;i++){
+      const u=uv.getX(i),v=uv.getY(i);
+      uv.setXY(i,(w>d?u:v)*repeats,w>d?v:u);
+    }
     addStatic(groupBoth, geo, 'gutterGrate', { hasUV2: false, castShadow: false });
   };
-  addCopingStrip((pxMin + pxMax) * 0.5, pzMin - inset - gutterW * 0.5, pxMax - pxMin + 0.8, gutterW);
-  addCopingStrip((pxMin + pxMax) * 0.5, pzMax + inset + gutterW * 0.5, pxMax - pxMin + 0.8, gutterW);
-  addCopingStrip(pxMin - inset - gutterW * 0.5, (pzMin + pzMax) * 0.5, gutterW, pzMax - pzMin);
-  addCopingStrip(pxMax + inset + gutterW * 0.5, (pzMin + pzMax) * 0.5, gutterW, pzMax - pzMin);
+  addCopingStrip((pxMin + pxMax) * 0.5, pzMin - inset - gutterW * 0.5, pxMax - pxMin + 2*(inset+gutterW), gutterW);
+  addCopingStrip((pxMin + pxMax) * 0.5, pzMax + inset + gutterW * 0.5, pxMax - pxMin + 2*(inset+gutterW), gutterW);
+  addCopingStrip(pxMin - inset - gutterW * 0.5, (pzMin + pzMax) * 0.5, gutterW, pzMax - pzMin + 2*inset);
+  addCopingStrip(pxMax + inset + gutterW * 0.5, (pzMin + pzMax) * 0.5, gutterW, pzMax - pzMin + 2*inset);
 
   // Subtle bullnose beveled turquoise ceramic pool coping lip (INTERVENE.md #22: small-radius chamfer catches water glint!)
   const addCurb = (cx, cz, w, d) => {
-    const g = makeBeveledBoxCore(THREE, w, 0.026, d, 0.010);
+    const g = roundedBox(THREE, w, 0.026, d, 0.010);
     g.translate(cx, deckY + 0.006, cz);
     applyWorldBoxUV1(g, 0.5);
     addStatic(groupBoth, g, 'poolCoping', { hasUV2: false, castShadow: false });
@@ -1799,27 +1869,54 @@ export function buildArchitecture(THREE, mats) {
   reqPlanar(poolWallE, 'pool_wall_E', 12.5, 4.8, 1.15, (x, y, z) => [z, y]);
   addStatic(groupBoth, poolWallE, 'poolWallTile', { hasUV2: true });
 
-  // Main deep-end drain grate (x=28.0, z=10.0, y=-4.49) + shallow drain (x=8.5, z=10.0)
-  for (const [dx, dy, dz] of [[28.0, -SPEC.pool.depthEast + 0.012, 10.0], [8.5, -SPEC.pool.depthWest + 0.012, 10.0]]) {
-    const drainGeo = makeBeveledBoxCore(THREE, 0.62, 0.02, 0.62, 0.005);
-    drainGeo.translate(dx, dy, dz);
-    addStatic(groupBoth, drainGeo, 'steelFrame', { hasUV2: false, castShadow: false });
+  // Stainless slotted covers. Deposits fill the lower throat first,
+  // then bridge adjacent slots as plaster washes off the skylight ribs.
+  for (const [x,z] of [[28,10],[8.5,10]]) {
+    const y=poolFloorY(x);
+    const rand=mulberry32(Math.round(400*x));
+    const part=(g,dx,h,dz,key='steelChrome',ruin=false)=>{
+      g.translate(x+dx,y+h,z+dz);
+      addStatic(ruin?groupRuin:groupBoth,g,key,{stateMask:ruin?2:3});
+    };
+    part(roundedBox(THREE,0.61,0.004,0.61),0,0.002,0,'rubberTread');
+    for(const sign of [-1,1]){
+      part(roundedBox(THREE,0.62,0.023,0.038,0.002),0,0.0115,sign*0.291);
+      part(roundedBox(THREE,0.038,0.023,0.544,0.002),sign*0.291,0.0115,0);
+      part(roundedBox(THREE,0.544,0.008,0.016),0,0.009,sign*0.106,'steelFrame');
+      for(const end of [-1,1]){
+        part(roundedCylinder(THREE,0.009,0.011,0.003,12),sign*0.29,0.024,end*0.29);
+        part(roundedCylinder(THREE,0.004,0.004,0.001,6),sign*0.29,0.0256,end*0.29,'steelFrame');
+      }
+    }
+    for(let i=-8;i<=8;i++){
+      part(roundedBox(THREE,0.015,0.012,0.544,0.0015),i*0.032,0.017,0);
+    }
+    if(SPEC.variant==='B'){
+      part(roundedBox(THREE,0.544,0.009,0.544),0,0.009,0,'drainSilt',true);
+      for(let k=0;k<94;k++){
+        const dx=rand()*0.48-0.24,dz=rand()*0.48-0.24;
+        const lump=wornChip(THREE,1,k);
+        lump.scale(0.018+rand()*0.041,0.005+rand()*0.018,0.012+rand()*0.034);
+        lump.rotateY(rand()*Math.PI);
+        part(lump,dx,0.013,dz,k%6?'drainSilt':'plasterFlake',true);
+      }
+    }
   }
 
   // Light-tight concrete foundation shell enclosing pool basin underside & perimeter (zero shadow leaks!)
-  const fSkirtN = makeBeveledBoxCore(THREE, lengthX + 1.0, 5.2, 0.35);
+  const fSkirtN = roundedBox(THREE, lengthX + 1.0, 5.2, 0.35);
   fSkirtN.translate(lengthX * 0.5, -2.35, -0.25);
   addStatic(groupBoth, fSkirtN, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
-  const fSkirtS = makeBeveledBoxCore(THREE, lengthX + 1.0, 5.2, 0.35);
+  const fSkirtS = roundedBox(THREE, lengthX + 1.0, 5.2, 0.35);
   fSkirtS.translate(lengthX * 0.5, -2.35, widthZ + 0.25);
   addStatic(groupBoth, fSkirtS, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
-  const fSkirtW = makeBeveledBoxCore(THREE, 0.35, 5.2, widthZ + 1.0);
+  const fSkirtW = roundedBox(THREE, 0.35, 5.2, widthZ + 1.0);
   fSkirtW.translate(-0.25, -2.35, widthZ * 0.5);
   addStatic(groupBoth, fSkirtW, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
-  const fSkirtE = makeBeveledBoxCore(THREE, 0.35, 5.2, widthZ + 1.0);
+  const fSkirtE = roundedBox(THREE, 0.35, 5.2, widthZ + 1.0);
   fSkirtE.translate(lengthX + 0.25, -2.35, widthZ * 0.5);
   addStatic(groupBoth, fSkirtE, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
-  const fFloor = makeBeveledBoxCore(THREE, lengthX + 1.0, 0.35, widthZ + 1.0);
+  const fFloor = roundedBox(THREE, lengthX + 1.0, 0.35, widthZ + 1.0);
   fFloor.translate(lengthX * 0.5, -4.85, widthZ * 0.5);
   addStatic(groupBoth, fFloor, 'exteriorConcrete', { hasUV2: false, receiveShadow: false });
 
@@ -1832,11 +1929,11 @@ export function buildArchitecture(THREE, mats) {
   // Heavy flared bolted foundation plinth on SE deck
   addBox(groupBoth, 'tower_plinth', 2.45, 0.34, 2.85, [33.85, deckY + 0.17, 18.55], 'towerConcrete', 0.72);
   for (const [bx, bz] of [[32.72, 17.28], [32.72, 19.82], [34.92, 17.28], [34.92, 19.82]]) {
-    const plate = makeBeveledBoxCore(THREE, 0.18, 0.03, 0.18, 0.006);
-    plate.translate(bx, deckY + 0.015, bz);
+    const plate = roundedBox(THREE, 0.18, 0.03, 0.18, 0.006);
+    plate.translate(bx, deckY + .355, bz);
     addStatic(groupBoth, plate, 'steelFrame', { hasUV2: false });
-    const bolt = makeBeveledCylinder(THREE, 0.022, 0.022, 0.06, 6);
-    bolt.translate(bx, deckY + 0.04, bz);
+    const bolt = roundedCylinder(THREE, 0.022, 0.022, 0.06, 6);
+    bolt.translate(bx, deckY + .38, bz);
     addStatic(groupBoth, bolt, 'steelFrame', { hasUV2: false });
   }
 
@@ -1862,8 +1959,14 @@ export function buildArchitecture(THREE, mats) {
         'towerConcrete', 0.62
       );
     }
+    // Bearing beneath each new crossbeam at the east end of the pool.
+    const pierH=p.height-deckY-platH;
+    addBox(groupBoth,`tower_pier_${idx}`,.48,pierH,.48,
+      [32.74,deckY+pierH/2,p.zCenter+.59],'towerConcrete',.88);
+    addBox(groupBoth,`tower_cap_${idx}`,1.32,.24,.88,
+      [32.74,p.height-platH-.12,p.zCenter+.46],'towerConcrete',.65);
     // Dark chamfered underside fascia strip & beveled anti-slip tread mat
-    const matGeo = makeBeveledBoxCore(THREE, platLen - 0.10, 0.022, p.width, 0.006);
+    const matGeo = roundedBox(THREE, platLen - 0.10, 0.022, p.width, 0.006);
     matGeo.translate(platCx, p.height + 0.011, p.zCenter);
     addStatic(groupBoth, matGeo, 'rubberTread', { hasUV2: false });
 
@@ -1874,71 +1977,70 @@ export function buildArchitecture(THREE, mats) {
     for (const sgn of [-1, 1]) {
       const rz = p.zCenter + sgn * (platW * 0.5 - 0.05);
       for (const ry of [p.height + rH, p.height + rH * 0.52]) {
-        const rail = makeBeveledCylinder(THREE, 0.020, 0.020, railLen, 8);
+        const rail = roundedCylinder(THREE, 0.020, 0.020, railLen, 8);
         rail.rotateZ(Math.PI * 0.5);
         rail.translate(railCx, ry, rz);
         addStatic(groupBoth, rail, 'steelChrome', { hasUV2: false });
       }
       for (let k = 0; k < 3; k++) {
-        const sx = platX1 - 0.12 - k * (railLen * 0.45);
-        const st = makeBeveledCylinder(THREE, 0.018, 0.018, rH, 6);
+        const sx = platX1 - 0.12 - k * (railLen-.12)/2;
+        const st = roundedCylinder(THREE, 0.018, 0.018, rH, 6);
         st.translate(sx, p.height + rH * 0.5, rz);
         addStatic(groupBoth, st, 'steelChrome', { hasUV2: false });
       }
     }
 
     // Rear landing bridge tying access ladder cleanly onto platform at p.height!
-    const ladX = 33.95, ladZ = 16.85;
-    const bridgeW = Math.max(0.4, ladX - (sp.x - 0.1));
-    const bridgeD = Math.max(0.5, Math.abs(ladZ - p.zCenter) + 0.5);
+    const ladX = ladderX-.036;
+    const bridgeW = ladX - sp.x;
+    const bridgeD = exitZ - p.zCenter + platW*.5;
     addBox(
       groupBoth, `tower_landing_${idx}`, bridgeW, 0.09, bridgeD,
-      [0.5 * (ladX + sp.x), p.height - 0.05, 0.5 * (ladZ + p.zCenter)],
+      [0.5 * (ladX + sp.x), p.height - 0.045, exitZ - bridgeD*.5],
       'steelFrame', 0.3
     );
+    // Close the two exposed ends of the bridge and the inside edge.
+    const edges=[
+      [platX1-.12,p.zCenter-platW*.5+.05,ladX-.08,p.zCenter-platW*.5+.05],
+      [sp.x+.06,exitZ-.05,ladX-.08,exitZ-.05],
+      [sp.x+.06,p.zCenter+platW*.5-.05,sp.x+.06,exitZ-.05],
+      [ladX-.08,p.zCenter-platW*.5+.05,ladX-.08,p.zCenter-.2]
+    ];
+    for(const [x,z,xx,zz] of edges){
+      const len=Math.hypot(xx-x,zz-z);
+      for(const h of [.52,1]){
+        const tube=roundedCylinder(THREE,.02,.02,len,8);
+        if(xx===x)tube.rotateX(Math.PI/2);else tube.rotateZ(Math.PI/2);
+        tube.translate((x+xx)/2,p.height+h,(z+zz)/2);
+        addStatic(groupBoth,tube,'steelChrome',{hasUV2:false});
+      }
+      const spans=Math.ceil(len/1.45);
+      for(let i=0;i<=spans;i++){
+        const post=roundedCylinder(THREE,.02,.02,1,8);
+        post.translate(x+(xx-x)*i/spans,p.height+.5,z+(zz-z)*i/spans);
+        addStatic(groupBoth,post,'steelChrome',{hasUV2:false});
+      }
+    }
+    // Guard the exposed outside edge and close off the drained tower.
+    const postX=ladX-.08;
+    for(let i=0;i<=6;i++){
+      const post=roundedCylinder(THREE,.02,.02,rH,8);
+      post.translate(postX,p.height+.5,p.zCenter-.2+(turnZ+.25-p.zCenter)*i/6);
+      addStatic(groupBoth,post,'steelChrome',{hasUV2:false});
+    }
+    for(const h of [.52,1]){
+      const guard=roundedCylinder(THREE,.02,.02,turnZ+.25-p.zCenter,8);
+      guard.rotateX(Math.PI/2);
+      guard.translate(postX,p.height+h,(turnZ-.15+p.zCenter)/2);
+      addStatic(groupBoth,guard,'steelChrome',{hasUV2:false});
+      const gate=roundedCylinder(THREE,.027,.027,platW-.08,8);
+      gate.rotateX(Math.PI/2);
+      gate.translate(platX0+.9,p.height+h,p.zCenter);
+      addStatic(groupRuin,gate,'lifeguardRed',{hasUV2:false,stateMask:2});
+    }
   });
 
-  // Vertical Rear Access Ladder anchored to deck, bolted to concrete spine every 1.1m via standoff struts!
-  const ladX = 33.95, ladZ = 16.85;
-  for (const dz of [-0.24, 0.24]) {
-    const rail = makeBeveledCylinder(THREE, 0.024, 0.024, 8.2, 8);
-    rail.translate(ladX, deckY + 4.1, ladZ + dz);
-    addStatic(groupBoth, rail, 'steelChrome', { hasUV2: false });
-    // Deck base flange
-    const fl = makeBeveledCylinder(THREE, 0.06, 0.06, 0.03, 8);
-    fl.translate(ladX, deckY + 0.015, ladZ + dz);
-    addStatic(groupBoth, fl, 'steelFrame', { hasUV2: false });
-  }
-  for (let ry = deckY + 0.35; ry <= 8.2; ry += 0.32) {
-    const rung = makeBeveledCylinder(THREE, 0.014, 0.014, 0.48, 6);
-    rung.rotateX(Math.PI * 0.5);
-    rung.translate(ladX, ry, ladZ);
-    addStatic(groupBoth, rung, 'steelChrome', { hasUV2: false });
-  }
-  // Structural standoff brackets bolted horizontally from ladder rails straight into curved concrete spine!
-  for (let sy = 1.4; sy <= 7.8; sy += 1.15) {
-    const tS = Math.min(1, Math.max(0, (sy - 0.30) / 8.45));
-    const sp = divingSpineSample(tS);
-    const p0 = new THREE.Vector3(sp.x, sy, sp.z);
-    const p1 = new THREE.Vector3(ladX, sy, ladZ);
-    const dir = new THREE.Vector3().subVectors(p1, p0);
-    const len = dir.length();
-    if (len > 0.05) {
-      const strut = makeBeveledCylinder(THREE, 0.022, 0.022, len, 6);
-      strut.translate(0, len * 0.5, 0);
-      strut.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize()));
-      strut.translate(p0.x, p0.y, p0.z);
-      addStatic(groupBoth, strut, 'steelFrame', { hasUV2: false });
-    }
-  }
-  // Safety cage hoops around upper ladder
-  for (let hy = 2.6; hy <= 7.8; hy += 1.05) {
-    const hoop = new THREE.TorusGeometry(0.38, 0.016, 6, 16, Math.PI * 1.25);
-    hoop.rotateX(Math.PI * 0.5);
-    hoop.rotateY(-Math.PI * 0.12);
-    hoop.translate(ladX + 0.16, hy, ladZ);
-    addStatic(groupBoth, hoop, 'steelFrame', { hasUV2: false });
-  }
+  addAccess(THREE,(g,key)=>addStatic(groupBoth,g,key,{hasUV2:false}),divingSpineSample);
 
   // =========================================================================
   // 10. 12 SPUTNIK SPHERICAL CHANDELIERS — BOLTED DIRECTLY TO RIB x PURLIN!
@@ -1953,13 +2055,13 @@ export function buildArchitecture(THREE, mats) {
       lampPositions.push([lx, ly, lz]);
 
       // Heavy flanged ceiling canopy bolted directly onto the transverse vault rib x purlin intersection
-      const canopy = makeBeveledCylinder(THREE, 0.16, 0.20, 0.14, 14);
+      const canopy = roundedCylinder(THREE, 0.16, 0.20, 0.14, 14);
       canopy.translate(lx, ribSoffitY, lz);
       addStatic(groupBoth, canopy, 'brassMetal', { hasUV2: false });
 
       // Central suspension rod running cleanly from canopy down to chandelier crown
       const rodH = ribSoffitY - ly - 0.28;
-      const rod = makeBeveledCylinder(THREE, 0.016, 0.016, rodH, 6);
+      const rod = roundedCylinder(THREE, 0.016, 0.016, rodH, 6);
       rod.translate(lx, ly + 0.28 + rodH * 0.5, lz);
       addStatic(groupBoth, rod, 'brassMetal', { hasUV2: false });
 
@@ -1970,7 +2072,7 @@ export function buildArchitecture(THREE, mats) {
         const pBot = new THREE.Vector3(lx + 0.48 * Math.cos(a), ly + 0.14, lz + 0.48 * Math.sin(a));
         const dir = new THREE.Vector3().subVectors(pBot, pTop);
         const len = dir.length();
-        const wire = makeBeveledCylinder(THREE, 0.0055, 0.0055, len, 4);
+        const wire = roundedCylinder(THREE, 0.0055, 0.0055, len, 4);
         wire.translate(0, len * 0.5, 0);
         wire.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize()));
         wire.translate(pTop.x, pTop.y, pTop.z);
@@ -1978,17 +2080,17 @@ export function buildArchitecture(THREE, mats) {
       }
 
       // Sculptural central opalescent Sputnik globe (Ø0.56m)
-      const coreGeo = new THREE.SphereGeometry(0.28, 18, 14);
+      const coreGeo = new THREE.SphereGeometry(0.28, 32, 20);
       coreGeo.translate(lx, ly, lz);
       addStatic(groupBoth, coreGeo, 'lampGlobe', { hasUV2: false, castShadow: false });
 
       // Equatorial brass ring + bottom finial spire
-      const collar = new THREE.TorusGeometry(0.30, 0.020, 6, 20);
+      const collar = new THREE.TorusGeometry(0.30, 0.020, 12, 48);
       collar.rotateX(Math.PI * 0.5);
       collar.translate(lx, ly, lz);
       addStatic(groupBoth, collar, 'brassMetal', { hasUV2: false });
 
-      const finial = new THREE.ConeGeometry(0.032, 0.24, 8);
+      const finial = roundedCylinder(THREE,.002,.032,.24,20);
       finial.rotateX(Math.PI);
       finial.translate(lx, ly - 0.38, lz);
       addStatic(groupBoth, finial, 'brassMetal', { hasUV2: false, castShadow: false });
@@ -2001,13 +2103,13 @@ export function buildArchitecture(THREE, mats) {
         const dy = Math.sin(elev);
         const dz = Math.sin(a) * Math.cos(elev);
         const armLen = 0.62;
-        const arm = makeBeveledCylinder(THREE, 0.010, 0.010, armLen, 5);
+        const arm = roundedCylinder(THREE, 0.010, 0.010, armLen, 5);
         arm.translate(0, armLen * 0.5, 0);
         arm.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(dx, dy, dz)));
         arm.translate(lx, ly, lz);
         addStatic(groupBoth, arm, 'brassMetal', { hasUV2: false, castShadow: false });
 
-        const orb = new THREE.SphereGeometry(0.088, 10, 8);
+        const orb = new THREE.SphereGeometry(0.088, 20, 12);
         orb.translate(lx + dx * (armLen + 0.06), ly + dy * (armLen + 0.06), lz + dz * (armLen + 0.06));
         addStatic(groupBoth, orb, 'lampGlobe', { hasUV2: false, castShadow: false });
       }
@@ -2027,7 +2129,7 @@ export function buildArchitecture(THREE, mats) {
       rot: [0, 0, -0.14],
     });
     // 1986 IN-USE: Crisp beveled enameled steel lane number plate facing West + 4 corner mounting screws!
-    const plateInUse = makeBeveledBoxCore(THREE, 0.014, 0.30, 0.32, 0.003);
+    const plateInUse = roundedBox(THREE, 0.014, 0.30, 0.32, 0.003);
     plateInUse.translate(bx - 0.245, deckY + 0.24, bz);
     addStatic(groupInUse, plateInUse, 'startingBlockBase', { hasUV2: false, castShadow: false, stateMask: 1 });
     const numGeoInUse = new THREE.PlaneGeometry(0.304, 0.284);
@@ -2041,7 +2143,7 @@ export function buildArchitecture(THREE, mats) {
 
     // Mounting screw heads (both states — in Ruin they stay behind even when plates fall off!)
     for (const [sy, sz] of [[0.125, -0.132], [0.125, 0.132], [-0.125, -0.132], [-0.125, 0.132]]) {
-      const bolt = makeBeveledCylinder(THREE, 0.007, 0.007, 0.018, 6);
+      const bolt = roundedCylinder(THREE, 0.007, 0.007, 0.018, 6);
       bolt.rotateZ(Math.PI * 0.5);
       bolt.translate(bx - 0.249, deckY + 0.24 + sy, bz + sz);
       addStatic(groupBoth, bolt, 'steelFrame', { hasUV2: false, castShadow: false });
@@ -2063,7 +2165,7 @@ export function buildArchitecture(THREE, mats) {
         shape.closePath();
         plateRuin = new THREE.ExtrudeGeometry(shape, {
           depth:.009, bevelEnabled:true, bevelThickness:.002,
-          bevelSize:.002, bevelSegments:1, steps:1, curveSegments:1,
+          bevelSize:.002, bevelSegments:3, steps:1, curveSegments:1,
         });
         plateRuin.rotateY(-Math.PI*.5);
         plateRuin.translate(.0045,0,0);
@@ -2072,7 +2174,7 @@ export function buildArchitecture(THREE, mats) {
         for(let k=0;k<pp.count;k++) uu.setXY(k,(pp.getX(k)+pW*.5)/pW,(pp.getY(k)+pH*.5)/pH);
         numGeoRuin.rotateY(-Math.PI*.5);
       } else {
-        plateRuin = makeBeveledBoxCore(THREE,.013,pH,pW,.003);
+        plateRuin = roundedBox(THREE,.013,pH,pW,.003);
         numGeoRuin = new THREE.PlaneGeometry(pW-.012,pH-.012);
         numGeoRuin.rotateY(-Math.PI*.5);
       }
@@ -2101,7 +2203,7 @@ export function buildArchitecture(THREE, mats) {
       outline.forEach(([u,v],i)=>i?shape.lineTo(u,v):shape.moveTo(u,v));
       shape.closePath();
       const backing=new THREE.ExtrudeGeometry(shape,{depth:.006,bevelEnabled:true,
-        bevelThickness:.001,bevelSize:.001,bevelSegments:1,steps:1,curveSegments:1});
+        bevelThickness:.001,bevelSize:.001,bevelSegments:3,steps:1,curveSegments:1});
       const face=new THREE.ShapeGeometry(shape);
       const pp=face.attributes.position,uv=face.attributes.uv;
       for(let k=0;k<pp.count;k++)uv.setXY(k,(lane+(pp.getX(k)+.155)/.31)/6,(pp.getY(k)+.145)/.29);
@@ -2115,7 +2217,7 @@ export function buildArchitecture(THREE, mats) {
     }
 
     // Backstroke stainless grip bar
-    const grip = makeBeveledCylinder(THREE, 0.015, 0.015, 0.48, 6);
+    const grip = roundedCylinder(THREE, 0.015, 0.015, 0.48, 6);
     grip.rotateX(Math.PI * 0.5);
     grip.translate(bx + 0.34, deckY + 0.34, bz);
     addStatic(groupBoth, grip, 'steelChrome', { hasUV2: false });
@@ -2124,62 +2226,48 @@ export function buildArchitecture(THREE, mats) {
   // 4 Stainless Steel Pool Ladders (anchored cleanly in deck sockets)
   for (const [lx, lz, inZ] of SPEC.pool.ladders) {
     for (const dx of [-0.26, 0.26]) {
-      const vRail = makeBeveledCylinder(THREE, 0.024, 0.024, 2.2, 8);
-      vRail.translate(lx + dx, deckY - 0.45, lz + inZ * 0.12);
-      addStatic(groupBoth, vRail, 'steelChrome', { hasUV2: false });
-      const arch = new THREE.TorusGeometry(0.28, 0.024, 8, 16, Math.PI);
-      arch.rotateY(Math.PI * 0.5);
-      arch.translate(lx + dx, deckY + 0.65, lz - inZ * 0.16);
-      addStatic(groupBoth, arch, 'steelChrome', { hasUV2: false });
-      const backLeg = makeBeveledCylinder(THREE, 0.024, 0.024, 0.68, 8);
-      backLeg.translate(lx + dx, deckY + 0.34, lz - inZ * 0.44);
-      addStatic(groupBoth, backLeg, 'steelChrome', { hasUV2: false });
-      const sock = makeBeveledCylinder(THREE, 0.055, 0.06, 0.025, 8);
+      // Single bent stainless tube. Each station shares its vertex ring
+      // with the next span, including both tangent points of each bend.
+      const stations = [[0,-0.44,0]];
+      for(let k=0;k<=32;k++){
+        const t=k*Math.PI/32;
+        stations.push([0.65+0.28*Math.sin(t),-0.16-0.28*Math.cos(t),t]);
+      }
+      for(let k=0;k<=10;k++){
+        const t=k*Math.PI/20;
+        stations.push([-1.48-0.095*Math.sin(t),0.025+0.095*Math.cos(t),Math.PI+t]);
+      }
+      stations.push([-1.575,-0.002,1.5*Math.PI]);
+      const rail = new THREE.CylinderGeometry(1,1,1,16,stations.length-1,true);
+      const {position,normal}=rail.attributes;
+      stations.forEach(([y,z,t],j)=>{
+        for(let k=0;k<=16;k++){
+          const id=(stations.length-1-j)*17+k;
+          const nx=normal.getX(id), nz=normal.getZ(id);
+          const ny=-inZ*nz*Math.sin(t), wz=nz*Math.cos(t);
+          normal.setXYZ(id,nx,ny,wz);
+          position.setXYZ(id,lx+dx+0.024*nx,deckY+y+0.024*ny,lz+inZ*z+0.024*wz);
+        }
+      });
+      addStatic(groupBoth,rail,'steelChrome');
+      const bumper = roundedCylinder(THREE,0.042,0.042,0.027,16);
+      bumper.rotateX(Math.PI/2);
+      bumper.translate(lx+dx,deckY-1.575,lz+inZ*0.0135);
+      addStatic(groupBoth,bumper,'rubberTread');
+      const sock = roundedCylinder(THREE, 0.055, 0.06, 0.025, 16);
       sock.translate(lx + dx, deckY + 0.012, lz - inZ * 0.44);
       addStatic(groupBoth, sock, 'steelFrame', { hasUV2: false, castShadow: false });
     }
     for (let step = 0; step < 4; step++) {
-      const tread = makeBeveledBoxCore(THREE, 0.52, 0.025, 0.085, 0.007);
+      const tread = roundedBox(THREE, 0.52, 0.025, 0.085, 0.007);
       tread.translate(lx, deckY - 0.30 - step * 0.32, lz + inZ * 0.14);
       addStatic(groupBoth, tread, 'steelChrome', { hasUV2: false });
     }
   }
 
-  // 5 Floating Lane Ropes (1986 ONLY)
-  for (let r = 1; r < SPEC.pool.lanes; r++) {
-    const rz = pzMin + r * SPEC.pool.laneWidth;
-    const rope = makeBeveledCylinder(THREE, 0.012, 0.012, SPEC.pool.length, 6);
-    rope.rotateZ(Math.PI * 0.5);
-    rope.translate((pxMin + pxMax) * 0.5, SPEC.hall.waterY + 0.012, rz);
-    addStatic(groupInUse, rope, 'steelChrome', { hasUV2: false, castShadow: false, stateMask: 1 });
-
-    const segLen = 0.24;
-    const count = Math.floor((SPEC.pool.length - 0.6) / segLen);
-    const matKeys = ['laneFloatRed', 'laneFloatWhite', 'laneFloatBlue'];
-    const buckets = [[], [], []];
-    for (let k = 0; k < count; k++) {
-      const fx = pxMin + 0.3 + k * segLen;
-      const distEnd = Math.min(fx - pxMin, pxMax - fx);
-      const bucket = distEnd < 5.0 ? 0 : (Math.floor(k / 3) % 2 === 0 ? 1 : 2);
-      buckets[bucket].push(fx);
-    }
-    buckets.forEach((fxs, bIdx) => {
-      if (!fxs.length) return;
-      const proto = makeBeveledCylinder(THREE, 0.054, 0.054, 0.15, 8);
-      proto.rotateZ(Math.PI * 0.5);
-      const inst = new THREE.InstancedMesh(proto, mats[matKeys[bIdx]], fxs.length);
-      const m4 = new THREE.Matrix4();
-      fxs.forEach((fx, idx) => {
-        m4.makeTranslation(fx, SPEC.hall.waterY + 0.014, rz);
-        inst.setMatrixAt(idx, m4);
-      });
-      inst.instanceMatrix.needsUpdate = true;
-      inst.castShadow = false;
-      inst.receiveShadow = true;
-      inst.userData.bake = { matKey: matKeys[bIdx], hasUV2: false, stateMask: 1, noBake: true };
-      groupInUse.add(inst);
-    });
-  }
+  const buoy=roundedCylinder(THREE,.054,.054,.15,8);
+  buoy.rotateZ(Math.PI*.5);
+  const updateLanes=buildLanes(THREE,groupBoth,mats,buoy);
 
   // =========================================================================
   // 12. SOUTH BENCH ROW (3 benches strictly in SOLID wall bays x=9.9, 20.7, 31.5 — NEVER blocking doors! INTERVENE #47)
@@ -2195,21 +2283,37 @@ export function buildArchitecture(THREE, mats) {
 
   // Elevated Lifeguard Chair (cleanly set at solid wall bay x=20.7, z=18.05 — NEVER visually obstructing doorways!)
   const lgX = 20.7, lgZ = 18.05;
-  for (const [dx, dz] of [[-0.34, -0.34], [0.34, -0.34], [-0.34, 0.34], [0.34, 0.34]]) {
-    const leg = makeBeveledCylinder(THREE, 0.020, 0.020, 1.82, 6);
+  for(const dx of [-.272,.272])for(const dz of [-.245,.245]){
+    for(const y of [.007,1.813]){
+      const pad=roundedCylinder(THREE,.044,.046,.014);
+      pad.translate(lgX+dx,deckY+y,lgZ+dz);
+      addStatic(groupBoth,pad,'steelFrame',{hasUV2:false});
+    }
+    const leg = roundedCylinder(THREE, 0.020, 0.020, 1.82, 6);
     leg.translate(lgX + dx, deckY + 0.91, lgZ + dz);
     addStatic(groupBoth, leg, 'steelChrome', { hasUV2: false });
+  }
+  for(let k=1;k<=5;k++){
+    const rung=roundedCylinder(THREE,.016,.016,.544);
+    rung.rotateZ(Math.PI/2);
+    rung.translate(lgX,deckY+.3*k,lgZ-.245);
+    addStatic(groupBoth,rung,'steelChrome',{hasUV2:false});
+  }
+  for(const dx of [-.272,.272]){
+    const bracket=roundedBox(THREE,.049,.49,.023,.005);
+    bracket.translate(lgX+dx,deckY+2.095,lgZ+.335);
+    addStatic(groupBoth,bracket,'steelFrame',{hasUV2:false});
   }
   addBox(groupBoth, 'lg_seat', 0.68, 0.06, 0.62, [lgX, deckY + 1.85, lgZ], 'lifeguardRed', 0.22);
   addBox(groupBoth, 'lg_back', 0.68, 0.54, 0.06, [lgX, deckY + 2.15, lgZ + 0.30], 'lifeguardRed', 0.22);
 
   // 1986 IN-USE ONLY: Lived-in Soviet poolside storytelling props from Concept v4 (red equipment basket & folded towels on South walkway!)
-  const basketBase = makeBeveledCylinder(THREE, 0.26, 0.21, 0.34, 12);
+  const basketBase = roundedCylinder(THREE, 0.26, 0.21, 0.34, 12);
   basketBase.translate(21.4, deckY + 0.17, 18.10);
   addStatic(groupInUse, basketBase, 'lifeguardRed', { hasUV2: false, stateMask: 1 });
   // Stack of neatly folded beveled white & turquoise cotton pool towels on South solid-bay bench (x=20.7, z=19.25)
   for (let t = 0; t < 3; t++) {
-    const tw = makeBeveledBoxCore(THREE, 0.42 - t * 0.02, 0.055, 0.32, 0.014);
+    const tw = roundedBox(THREE, 0.42 - t * 0.02, 0.055, 0.32, 0.014);
     tw.rotateY(t * 0.08 - 0.05);
     tw.translate(20.95, deckY + 0.51 + t * 0.056, 19.24);
     addStatic(groupInUse, tw, t === 1 ? 'startingBlockTop' : 'laneFloatWhite', { hasUV2: false, stateMask: 1 });
@@ -2219,9 +2323,95 @@ export function buildArchitecture(THREE, mats) {
   // 13. RUIN CAUSAL DEBRIS ONLY (Glass shard fans below broken windows +
   //     fallen paint/tile flakes directly below damp leak zones — ZERO VINES!)
   // =========================================================================
+  // Litter caught against obstacles. A print sheet curls along a fold,
+  // thin aluminium buckles between rolled rims and tile breaks across
+  // a brittle edge. Sample the actual slab elevation after placement.
+  const deckObstacles=[];
+  const trashRand = mulberry32(41109);
+  const scatter = (cx,cz,count,kind,rx,rz) => {
+    for(let j=0;j<count;j++){
+      const rot=trashRand()*Math.PI*2;
+      const x=cx+(trashRand()-0.5)*rx,z=cz+(trashRand()-0.5)*rz;
+      const {xMin,xMax,zMin,zMax}=SPEC.pool;
+      const y=z>zMin && z<zMax && x>xMin && x<xMax ? poolFloorY(x):deckY;
+      const place=(g,key)=>{
+        g.rotateY(rot); g.translate(x,y+0.001,z);
+        addStatic(groupRuin,g,key,{hasUV2:false,stateMask:2});
+      };
+      if(kind==='paper'){
+        const w=0.11+trashRand()*0.18;
+        const sheet=new THREE.PlaneGeometry(w,w*0.71,9,6);
+        sheet.rotateX(-Math.PI/2);
+        const a=sheet.attributes.position,fold=trashRand()*0.66+0.16;
+        for(let k=0;k<a.count;k++){
+          const u=k%10/9,v=Math.floor(k/10)/6;
+          const edge=u===0||u===1||v===0||v===1;
+          const lift=Math.pow(Math.max(0,u+v-1.48),2)*0.14;
+          a.setY(k,lift+0.012*Math.max(0,1-6*Math.abs(u-fold+v*0.15))+trashRand()*0.003);
+          if(edge)a.setX(k,a.getX(k)+(trashRand()-0.5)*0.018);
+        }
+        const page=(j+Math.floor(cx))%4;
+        const uv=sheet.attributes.uv;
+        for(let k=0;k<uv.count;k++){
+          uv.setXY(k,(page%2+0.02+0.96*uv.getX(k))*0.5,
+            (1-Math.floor(page/2)+0.02+0.96*uv.getY(k))*0.5);
+        }
+        sheet.computeVertexNormals();
+        deckObstacles.push([x,z,w*0.61]);
+        place(sheet,'oldPaper');
+      } else if(kind==='can'){
+        const body=roundedCylinder(THREE,0.032,0.032,0.122,20,6);
+        const a=body.attributes.position;
+        const dent=0.3+0.45*trashRand();
+        for(let k=0;k<a.count;k++){
+          const squeeze=Math.max(0,1-Math.abs(a.getY(k)+0.008)*21);
+          a.setX(k,a.getX(k)*(1-dent*squeeze));
+        }
+        body.computeVertexNormals();
+        body.rotateZ(Math.PI/2);body.translate(0,0.034,0);
+        deckObstacles.push([x,z,0.075]);
+        place(body,'steelChrome');
+        for(const side of [-1,1]){
+          const lip=new THREE.TorusGeometry(0.032,0.0018,8,24);
+          lip.rotateY(Math.PI/2);lip.translate(side*0.061,0.034,0);
+          place(lip,'steelChrome');
+        }
+      } else {
+        const r=0.012+0.086*Math.pow(trashRand(),2);
+        const sides=3+Math.floor(trashRand()*4);
+        const outline=new THREE.Shape();
+        for(let k=0;k<sides;k++){
+          const a=k*2*Math.PI/sides;
+          const x=r*Math.cos(a),y=r*Math.sin(a);
+          if(k)outline.lineTo(x,y);else outline.moveTo(x,y);
+        }
+        outline.closePath();
+        const chunk=new THREE.ExtrudeGeometry(outline,{depth:.01,bevelThickness:.001,
+          bevelSize:.0009,bevelSegments:3,steps:1});
+        chunk.translate(0,0,-.005);chunk.rotateX(-Math.PI/2);
+        chunk.scale(1,1,0.34+trashRand()*0.45);
+        chunk.translate(0,0.006,0);
+        place(chunk,'plasterFlake');
+      }
+    }
+  };
+  // Window litter, abandoned changing-room papers and discarded drinks.
+  for(const [x,z,n] of [[9.7,1.15,6],[15,19.1,3],[15,22.7,9],[12.3,26.5,2],[8,5.1,4]]){
+    scatter(x,z,n,'paper',1.52,1.11);
+    scatter(x+0.35,z+0.21,1,'can',0.46,0.32);
+  }
+  // Brittle chips near damp plaster and the two skylight drip zones.
+  for(const [x,z,n] of [[13,0.72,19],[15,19.44,13],[12.2,26.5,6]]){
+    scatter(x,z,n,'tile',1.26,0.74);
+  }
+  if(SPEC.variant==='B') for(const leak of leaks){
+    scatter(leak.x-leak.rx*0.56,leak.z+leak.rz*0.67,16,'tile',1.26,0.74);
+    scatter(leak.x+0.22,leak.z-0.1,5,'tile',0.72,0.48);
+  }
   const rndDebris = mulberry32(4171986);
-  const shardProto = new THREE.ConeGeometry(0.068, 0.008, 3);
-  shardProto.scale(1.45, 1.0, 0.72);
+  const shardProto = paneShard(THREE);
+  const deckHeight=()=>deckY;
+  const blocked=(x,z,r)=>deckObstacles.some(([ox,oz,or])=>Math.hypot(ox-x,oz-z)<or+r);
   const shardMats = [];
   for (let i = 0; i < centersX.length; i++) {
     const cx = centersX[i];
@@ -2237,7 +2427,7 @@ export function buildArchitecture(THREE, mats) {
         .makeTranslation(sx, deckY + 0.006, sz)
         .multiply(new THREE.Matrix4().makeRotationY(rndDebris() * Math.PI * 2))
         .multiply(new THREE.Matrix4().makeScale(sc, 1.0, sc * (0.6 + rndDebris() * 0.7)));
-      shardMats.push(m);
+      if(!blocked(sx,sz,0.055*sc)) shardMats.push(settle(THREE,shardProto,m,deckHeight));
     }
   }
   const glassShardsInst = new THREE.InstancedMesh(shardProto, mats.glassShard, shardMats.length);
@@ -2249,7 +2439,7 @@ export function buildArchitecture(THREE, mats) {
   groupRuin.add(glassShardsInst);
 
   // Fallen paint/plaster/tile rubble chunks strictly beneath discrete leaky rib joints & wall bases (natural flat spalled slabs!)
-  const flakeProto = new THREE.DodecahedronGeometry(0.036, 0);
+  const flakeProto = wornChip(THREE,.036);
   flakeProto.scale(1.45, 0.20, 0.95);
   const flakeMats = [];
   for (let i = 0; i < ribXs.length; i++) {
@@ -2266,12 +2456,12 @@ export function buildArchitecture(THREE, mats) {
           .multiply(new THREE.Matrix4().makeRotationY(rndDebris() * Math.PI * 2))
           .multiply(new THREE.Matrix4().makeRotationZ((rndDebris() - 0.5) * 0.25))
           .multiply(new THREE.Matrix4().makeScale(sc, 0.65 + rndDebris() * 0.6, sc * (0.6 + rndDebris() * 0.6)));
-        flakeMats.push(m);
+        flakeMats.push(settle(THREE,flakeProto,m,deckHeight));
       }
     }
   }
   // Detached mosaic tiles & spalled concrete chunks settled inside drained pool basin (walls, coves & deep low end!)
-  for (let k = 0; k < 220; k++) {
+  for (let k = 0; k < 146; k++) {
     const nearEdge = rndDebris() < 0.60;
     const fx = nearEdge
       ? (pxMin + 0.4 + rndDebris() * (pxMax - pxMin - 0.8))
@@ -2285,7 +2475,7 @@ export function buildArchitecture(THREE, mats) {
       .makeTranslation(fx, fy, fz)
       .multiply(new THREE.Matrix4().makeRotationY(rndDebris() * Math.PI * 2))
       .multiply(new THREE.Matrix4().makeScale(sc, 0.65 + rndDebris() * 0.7, sc));
-    flakeMats.push(m);
+    flakeMats.push(settle(THREE,flakeProto,m,poolFloorY));
   }
   const flakesInst = new THREE.InstancedMesh(flakeProto, mats.plasterFlake, flakeMats.length);
   flakeMats.forEach((m, i) => flakesInst.setMatrixAt(i, m));
@@ -2295,50 +2485,24 @@ export function buildArchitecture(THREE, mats) {
   flakesInst.userData.bake = { matKey: 'plasterFlake', hasUV2: false, stateMask: 2, noBake: true };
   groupRuin.add(flakesInst);
 
-  // 3D Windblown Fallen Silver Birch Leaf Clusters (blown diagonally from broken North windows onto deck & pool coves!)
-  const fallenLeafProto = new THREE.PlaneGeometry(0.18, 0.18, 2, 2);
-  {
-    const lp = fallenLeafProto.attributes.position;
-    for (let i = 0; i < lp.count; i++) {
-      const lx = lp.getX(i), ly = lp.getY(i);
-      lp.setZ(i, (lx * lx + ly * ly) * 1.8); // gentle 3D dry leaf curl!
-    }
-    fallenLeafProto.rotateX(-Math.PI * 0.5);
-    fallenLeafProto.computeVertexNormals();
-  }
+  const fallenLeafProto = birchLamina(THREE);
   const fallenLeafMats = [];
   // North deck windblown drifts below the 6 broken North windows
   for (let i = 0; i < centersX.length; i++) {
     const cx = centersX[i];
-    for (let k = 0; k < 44; k++) {
+    for (let k = 0; k < 17; k++) {
       const dist = 0.25 + Math.pow(rndDebris(), 1.25) * 3.35;
-      const spread = (rndDebris() - 0.42) * 3.1 + dist * 0.34;
+      const spread = (rndDebris()-0.5)*(0.48+dist*0.41) + dist*0.34;
       const lx = Math.max(0.4, Math.min(35.6, cx + spread));
       const lz = Math.min(pzMin - 0.18, 0.25 + dist);
-      const sc = 0.65 + rndDebris() * 1.25;
+      const sc = 0.67 + rndDebris() * 0.60;
       const m = new THREE.Matrix4()
         .makeTranslation(lx, deckY + 0.012 + rndDebris() * 0.015, lz)
         .multiply(new THREE.Matrix4().makeRotationY(rndDebris() * Math.PI * 2))
         .multiply(new THREE.Matrix4().makeRotationX((rndDebris() - 0.5) * 0.45))
         .multiply(new THREE.Matrix4().makeScale(sc, sc, sc));
-      fallenLeafMats.push(m);
+      if(!blocked(lx,lz,0.066*sc)) fallenLeafMats.push(settle(THREE,fallenLeafProto,m,deckHeight));
     }
-  }
-  // Windblown birch leaves drifted into pool floor North/South coves & shallow/deep ends
-  for (let k = 0; k < 240; k++) {
-    const onNorthCove = rndDebris() < 0.58;
-    const lx = pxMin + 0.3 + rndDebris() * (pxMax - pxMin - 0.6);
-    const lz = onNorthCove
-      ? (pzMin + 0.15 + Math.pow(rndDebris(), 1.45) * 3.2)
-      : (pzMax - 0.15 - Math.pow(rndDebris(), 1.55) * 2.2);
-    const ly = poolFloorY(lx) + 0.015 + rndDebris() * 0.012;
-    const sc = 0.70 + rndDebris() * 1.35;
-    const m = new THREE.Matrix4()
-      .makeTranslation(lx, ly, lz)
-      .multiply(new THREE.Matrix4().makeRotationY(rndDebris() * Math.PI * 2))
-      .multiply(new THREE.Matrix4().makeRotationX((rndDebris() - 0.5) * 0.42))
-      .multiply(new THREE.Matrix4().makeScale(sc, sc, sc));
-    fallenLeafMats.push(m);
   }
   const fallenLeavesInst = new THREE.InstancedMesh(fallenLeafProto, mats.fallenLeaf, fallenLeafMats.length);
   fallenLeafMats.forEach((m, i) => fallenLeavesInst.setMatrixAt(i, m));
@@ -2417,6 +2581,15 @@ export function buildArchitecture(THREE, mats) {
     // Volumetric 3D birch canopy leaf card with SPHERICAL OUTWARD NORMALS (rounds every crown into a true 3D volume, NEVER flat cutouts!)
     const addCanopyCard = (centerPt, puffCenter, puffRad, width, height, yaw, pitch, roll, rgb) => {
       const safeZ = Math.min(maxZ - width * 0.15, centerPt[2]);
+      // Art-directed canopy breaks along the hero composition. They remain
+      // fixed in world space under time-lapse lighting and in CUDA.
+      if (stateMask===2 && SPEC.variant==='B') {
+        const along=centerPt[0]+safeZ*0.27673;
+        const above=centerPt[1]+safeZ*0.71069-4.55;
+        const edge=Math.min(Math.abs(along-9.65),Math.abs(along-15.55),
+          Math.abs(along-20.95),Math.abs(along-31.35));
+        if(Math.hypot(edge,above)<1.46+width*0.40) return;
+      }
       const e = new THREE.Euler(pitch, yaw, roll, 'YXZ');
       const q = new THREE.Quaternion().setFromEuler(e);
       const hw = width * 0.5;
@@ -2632,6 +2805,7 @@ export function buildArchitecture(THREE, mats) {
     trunkGeo.setAttribute('normal', new THREE.Float32BufferAttribute(trunkNorm, 3));
     trunkGeo.setAttribute('uv', new THREE.Float32BufferAttribute(trunkUv, 2));
     trunkGeo.setAttribute('color', new THREE.Float32BufferAttribute(trunkCol, 3));
+    if(standCfg.south) trunkGeo.rotateY(Math.PI).translate(36,0,28.3);
     trunkGeo.setIndex(trunkIdx);
     addStatic(parent, trunkGeo, 'birchBark', { hasUV2: false, stateMask, castShadow: true, receiveShadow: true });
 
@@ -2640,6 +2814,7 @@ export function buildArchitecture(THREE, mats) {
     leafGeo.setAttribute('normal', new THREE.Float32BufferAttribute(leafNorm, 3));
     leafGeo.setAttribute('uv', new THREE.Float32BufferAttribute(leafUv, 2));
     leafGeo.setAttribute('color', new THREE.Float32BufferAttribute(leafCol, 3));
+    if(standCfg.south) leafGeo.rotateY(Math.PI).translate(36,0,28.3);
     leafGeo.setIndex(leafIdx);
     const leafMesh = addStatic(parent, leafGeo, stateMask === 1 ? 'birchLeafInUse' : 'birchLeafRuin', {
       hasUV2: false, stateMask, alphaCutout: true, castShadow: true, receiveShadow: true,
@@ -2711,6 +2886,21 @@ export function buildArchitecture(THREE, mats) {
 
   buildBirchStand(groupInUse, 1, makeForestStand(false), 19860426);
   buildBirchStand(groupRuin, 2, makeForestStand(true), 20261217);
+  // Rear yard beyond the three changing-room windows. Rotate the
+  // terrain with the stand so trunk bases still meet the soil.
+  const yard=extGround.clone().rotateY(Math.PI).translate(36,0,28.3);
+  addStatic(groupBoth,yard,'exteriorGround',{hasUV2:false,castShadow:false});
+  for(const [parent,mask] of [[groupInUse,1],[groupRuin,2]]){
+    const trees=[], shrubs=[];
+    const rand=mulberry32(62311);
+    for(let i=0;i<13;i++){
+      const x=1+3.1*i+rand(), z=-4-rand()*5;
+      trees.push([x,z,(5+rand()*5)*(mask===1?.58:1),.13,.63,1]);
+      shrubs.push([x,z+1.4,2.5,mask===1?1.5:3.4,6]);
+      trees.push([x+1.4,z-9,13+rand()*4,.18,.78,1]);
+    }
+    buildBirchStand(parent,mask,{south:true,maxZ:-1.9,trees,shrubs},91852);
+  }
 
   // =========================================================================
   // 15. PACK ALL LIGHTMAP UV2 CHARTS & FINALIZE DEFERRED GEOMETRIES
@@ -2721,9 +2911,7 @@ export function buildArchitecture(THREE, mats) {
     applyChartUV2(item.geo, item.chart, item.mapFn);
   }
   for (const bs of boxSpecs) {
-    const geo = makeUnwrappedBoxGeo(THREE, bs.w, bs.h, bs.d, bs.chart);
-    // Preserve atlas allocation while making millimetric joinery corrections.
-    if (bs.opts.geometryScale) geo.scale(...bs.opts.geometryScale);
+    const geo = makeUnwrappedBoxGeo(THREE, bs.w, bs.h, bs.d, bs.chart,bs.matKey,bs.opts.geometryScale);
     applyWorldBoxUV1(geo, 0.5);
     addStatic(bs.holder, geo, bs.matKey, { ...bs.opts, hasUV2: true });
   }
@@ -2748,9 +2936,14 @@ export function buildArchitecture(THREE, mats) {
 
   return {
     root,
+    updateLanes,
     stateGroups: { both: groupBoth, inuse: groupInUse, ruin: groupRuin },
     foliageMeshes,
     atlasInfo,
+    deckCharts: ['west','east','north','south'].map(side=>{
+      const c=packer.charts.find(chart=>chart.name==='deck_'+side);
+      return new THREE.Vector4(c.u0,c.v0,c.uw,c.vh);
+    }),
     lampPositions,
     stats: { totalTris: Math.round(totalTris), uv2Meshes },
   };
@@ -2767,7 +2960,7 @@ export function batchArchitecture(THREE, arch) {
     group.traverse((obj) => {
       if (!obj.isMesh || obj.isInstancedMesh || preserve.has(obj)) return;
       const b = obj.userData.bake || {};
-      const key = `${b.matKey}|${b.hasUV2 ? 1 : 0}|${obj.castShadow ? 1 : 0}|${obj.receiveShadow ? 1 : 0}|${b.glass ? 1 : 0}`;
+      const key = `${obj.material.userData.room || "hall"}|${b.matKey}|${b.hasUV2 ? 1 : 0}|${obj.castShadow ? 1 : 0}|${obj.receiveShadow ? 1 : 0}|${b.glass ? 1 : 0}`;
       if (!buckets.has(key)) buckets.set(key, { mat: obj.material, bake: { ...b }, castShadow: obj.castShadow, receiveShadow: obj.receiveShadow, items: [] });
       buckets.get(key).items.push(obj);
       toRemove.push(obj);

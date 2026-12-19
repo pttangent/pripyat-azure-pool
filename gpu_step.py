@@ -5,7 +5,7 @@ and RTX 5090 Chrome headless screenshot captures."""
 import os, io, sys, time, json, zipfile, struct, base64, subprocess, argparse
 import numpy as np
 from PIL import Image, ImageDraw
-from gpu_runner import curl, BASE, PROXY, TOKEN
+from gpu_runner import curl, BASE
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.dirname(ROOT)
@@ -42,12 +42,7 @@ def poll_once(jid, wait_s=7.0, out_zip_path=None):
                 print(s['log_tail'][-1500:], flush=True)
             if out_zip_path:
                 os.makedirs(os.path.dirname(os.path.abspath(out_zip_path)), exist_ok=True)
-                subprocess.run(
-                    ['curl', '--fail', '--retry', '2', '--retry-all-errors', '--max-time', '180',
-                     '-s', '--proxy', PROXY, '-H', f'Authorization: Bearer {TOKEN}',
-                     '-o', out_zip_path, f'{BASE}/jobs/{jid}/out'],
-                    check=True
-                )
+                curl('-o', out_zip_path, f'{BASE}/jobs/{jid}/out')
             return 'done', s
         if st.startswith(('failed', 'error')):
             if s.get('log_tail'):
@@ -253,7 +248,7 @@ def aces_film(x):
 def save_gt_png(hdr, out_path, exposure=1.34):
     mapped = aces_film(np.maximum(hdr, 0.0) * exposure)
     srgb = np.clip(np.power(mapped, 1.0 / 2.2) * 255.0, 0, 255).astype(np.uint8)
-    Image.fromarray(srgb, 'RGB').save(out_path)
+    Image.fromarray(srgb).save(out_path, quality=95, subsampling=0)
 
 
 def encode_hdr_lightmap(hdr, out_preview_png, quality=86):
@@ -267,11 +262,13 @@ def encode_hdr_lightmap(hdr, out_preview_png, quality=86):
     buf = io.BytesIO()
     im.save(buf, format='WEBP', quality=quality, method=6)
     raw = buf.getvalue()
+    with open(os.path.splitext(out_preview_png)[0]+".webp", "wb") as f:
+        f.write(raw)
     uri = 'data:image/webp;base64,' + base64.b64encode(raw).decode('ascii')
     return uri, peak, len(raw)
 
 
-def submit_bake(variant=None):
+def submit_bake(variant=None, study=None):
     if variant:
         set_variant(variant)
     subprocess.run(['node', os.path.join(ROOT, 'export_scene.mjs')], check=True)
@@ -305,8 +302,12 @@ try:
         m = aces(np.maximum(hdr, 0.0) * exp)
         s = np.clip(np.power(m, 1.0 / 2.2) * 255.0, 0, 255).astype(np.uint8)
         Image.fromarray(s, "RGB").save(outp, quality=95)
-    save_gt(read_hdr("out/gt_inuse.hdrbin"), "out/gt_inuse.png", 1.34)
-    save_gt(read_hdr("out/gt_ruin.hdrbin"),  "out/gt_ruin.png",  1.36)
+    for state, exposure in [('inuse', 1.34), ('ruin', 1.36)]:
+        for suffix in ['', '_B', '_C']:
+            stem = f'out/gt_{state}{suffix}'
+            save_gt(read_hdr(stem + '.hdrbin'), stem + '.jpg', exposure)
+            if not suffix:
+                save_gt(read_hdr(stem + '.hdrbin'), stem + '.png', exposure)
     scales = {}
     for key, fn in [("inuseSky","inuse_sky"),("inuseBounce","inuse_bounce"),("ruinSky","ruin_sky"),("ruinBounce","ruin_bounce")]:
         hdr = read_hdr(f"out/{fn}.hdrbin")
@@ -321,25 +322,47 @@ try:
     with open("out/baked_meta.json", "w") as f:
         json.dump({"scales": scales}, f)
     # Remove giant 72MB raw float32 hdrbins so zip download takes ~3s instead of 100s!
-    for fn in ["gt_inuse.hdrbin","gt_ruin.hdrbin","inuse_sky.hdrbin","inuse_bounce.hdrbin","ruin_sky.hdrbin","ruin_bounce.hdrbin"]:
+    for fn in ["gt_inuse.hdrbin","gt_ruin.hdrbin","gt_inuse_B.hdrbin","gt_inuse_C.hdrbin","gt_ruin_B.hdrbin","gt_ruin_C.hdrbin","inuse_sky.hdrbin","inuse_bounce.hdrbin","ruin_sky.hdrbin","ruin_bounce.hdrbin"]:
         p = os.path.join("out", fn)
         if os.path.exists(p): os.remove(p)
     print("REMOTE_ENCODE_OK", scales, flush=True)
 except Exception as e:
     print("REMOTE_ENCODE_FALLBACK:", e, flush=True)
 '''
+    if study:
+        with open(os.path.join(BAKER,'views.inc')) as stream:
+            if not study.isidentifier() or not study.isascii() or ('"_' + study + '"') not in stream.read():
+                raise ValueError('Unknown study')
+        job_py = job_py.split('# Fast remote encoding')[0].replace('pathtracer.exe\n"""','pathtracer.exe _'+study+'\n"""')
     return submit_zip({
         'job.py': job_py,
         'pathtracer.cu': ('path', os.path.join(BAKER, 'pathtracer.cu')),
+        'views.inc': ('path', os.path.join(BAKER, 'views.inc')),
+        'ceramic.inc': ('path', os.path.join(BAKER, 'ceramic.inc')),
+        'drainage.inc': ('path', os.path.join(BAKER, 'drainage.inc')),
         'scene.bin': ('path', os.path.join(BAKER, 'scene.bin')),
         'birch_leaf_alpha_256.bin': ('path', os.path.join(ASSETS, 'birch_leaf_alpha_256.bin')),
         'cosmic_mosaic_256x144.rgb': ('path', os.path.join(ASSETS, 'cosmic_mosaic_256x144.rgb')),
     })
 
 
+def finish_study(path,study):
+    with zipfile.ZipFile(path) as archive:
+        allowed = [f'gt_{era}_{study}.hdrbin' for era in ('inuse','ruin')]
+        if len(archive.namelist())!=1 or archive.namelist()[0] not in allowed:
+            raise ValueError('Expected exactly one HDR study')
+        name=archive.namelist()[0]
+        hdr=read_hdrbin(archive.extract(name,BAKER))
+        if not np.isfinite(hdr).all() or hdr.max()<=0:
+            raise ValueError('Invalid HDR study')
+        save_gt_png(hdr,os.path.join(BAKER,name[:-7]+'.jpg'),
+                    1.34 if name.startswith('gt_inuse') else 1.36)
+
+
 def finish_bake(jid, zip_out, variant=None):
     with zipfile.ZipFile(zip_out) as z:
-        assert z.testzip() is None, 'Corrupt bake output zip'
+        if z.testzip() is not None:
+            raise ValueError('Corrupt bake output zip')
         names = set(z.namelist())
         z.extractall(BAKER)
     if 'baked_meta.json' in names:
@@ -371,6 +394,21 @@ def finish_bake(jid, zip_out, variant=None):
         ruin_sky_uri,  s_rs, b_rs = encode_hdr_lightmap(read_hdrbin(os.path.join(BAKER, 'ruin_sky.hdrbin')),     os.path.join(BAKER, 'lm_ruin_sky.png'), 86)
         ruin_bnc_uri,  s_rb, b_rb = encode_hdr_lightmap(read_hdrbin(os.path.join(BAKER, 'ruin_bounce.hdrbin')),  os.path.join(BAKER, 'lm_ruin_bounce.png'), 86)
 
+        for state in ('inuse', 'ruin'):
+            for suffix in ('', '_B', '_C'):
+                if f'gt_{state}{suffix}.hdrbin' not in names:
+                    raise ValueError(f'Missing {state} capture {suffix}')
+    for name in names:
+        if name.startswith('gt_') and name.endswith('.hdrbin') and os.path.basename(name) == name:
+            hdr = read_hdrbin(os.path.join(BAKER, name))
+            if not np.isfinite(hdr).all() or hdr.max() <= 0:
+                raise ValueError('Invalid capture: ' + name)
+            save_gt_png(hdr, os.path.join(BAKER, os.path.splitext(name)[0]+'.jpg'),
+                        1.34 if name.startswith('gt_inuse') else 1.36)
+    meta = dict(job_id=jid, scales=dict(inuseSky=s_is, inuseBounce=s_ib, ruinSky=s_rs, ruinBounce=s_rb),
+                timing=json.load(open(os.path.join(BAKER, 'timing.json'))))
+    with open(os.path.join(BAKER, 'baked_meta.json'), 'w') as f:
+        json.dump(meta, f, indent=2)
     js_path = os.path.join(ROOT, 'src', 'baked_gi.js')
     with open(js_path, 'w') as f:
         f.write(f'// Auto-generated RTX 5090 CUDA 5-bounce separated GI lightmaps (job {jid})\n')
@@ -404,9 +442,11 @@ def main():
 
     sb = sub.add_parser('submit-bake')
     sb.add_argument('--variant', default=None)
+    sb.add_argument('--study',default=None)
 
     pb = sub.add_parser('poll-bake')
     pb.add_argument('--job', required=True)
+    pb.add_argument('--study',default=None)
     pb.add_argument('--variant', default=None)
     pb.add_argument('--wait', type=float, default=6.5)
 
@@ -424,12 +464,17 @@ def main():
         else:
             print(f'STATUS={st}', flush=True)
     elif args.cmd == 'submit-bake':
-        submit_bake(args.variant)
+        submit_bake(args.variant,args.study)
     elif args.cmd == 'poll-bake':
-        zip_out = os.path.join(BAKER, 'bake-out.zip')
+        if args.study and not (args.study.isidentifier() and args.study.isascii()):
+            raise ValueError('Invalid study name')
+        zip_out = os.path.join(BAKER,'study-out.zip' if args.study else 'bake-out.zip')
         st, _ = poll_once(args.job, wait_s=args.wait, out_zip_path=zip_out)
         if st == 'done':
-            finish_bake(args.job, zip_out, args.variant)
+            if args.study:
+                finish_study(zip_out,args.study)
+            else:
+                finish_bake(args.job, zip_out, args.variant)
             print('STATUS=DONE', flush=True)
         else:
             print(f'STATUS={st}', flush=True)

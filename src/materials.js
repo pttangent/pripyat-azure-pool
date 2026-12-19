@@ -1,3 +1,13 @@
+import {dialTexture} from './clock.js';
+import {applySurfaces} from './surfaces.js';
+import {impactGLSL} from './weather.js';
+import {glazing,canopy} from './transmission.js';
+import {floatColors} from './lane_ropes.js';
+import {faceY,faceZ,risers} from './shower.js';
+import {frostedGlass} from "./frosted.js";
+import {ceramicGLSL,ceramics,basinGlaze} from './ceramic.js';
+import {dryLeafMaps} from './windfall.js';
+import {reededGlass} from './reeded.js';
 // Azure Pool v3 — Physically-Based Gloss-Free Materials + Causal World-Space Traces + Separated GI
 // Follows Afterlight method & LOGIC-CHECK.md:
 //   - Zero highlights baked into albedo textures; all gloss comes from physically varied shader roughness.
@@ -12,12 +22,18 @@ import { VOL_TEXTURES } from './baked_textures.js';
 import { POOL_WAVE_GLSL, DRAINAGE_TOPOGRAPHY_GLSL } from './water_fields.js';
 
 export const SHARED_UNIFORMS = {
+  uRain:{value:0}, uWet:{value:0},
   uTime: { value: 12.0 },
+  uDeckCharts:{value:null},
   uRuin: { value: 0.0 },
   uVariant: { value: SPEC.variant === 'A' ? 0.0 : 1.0 },
   uBounceOn: { value: 1.0 },
   uCausticsOn: { value: 1.0 },
   uHasBakedGI: { value: 0.0 },
+  uDeckSun:{value:null},
+  uPoolSun: {value:null}, uSunBounds:{value:null},
+  uSunMatrix: {value:null},
+  uIncidentSun: {value:null},
   uSunToInUse: { value: null },
   uSunToRuin: { value: null },
   uInUseSkyMap: { value: null },
@@ -25,6 +41,7 @@ export const SHARED_UNIFORMS = {
   uRuinSkyMap: { value: null },
   uRuinBounceMap: { value: null },
   uGIScales: { value: null },
+  uDeckVP:{value:null},
   uDeckReflMap: { value: null },
   uDeckReflOn: { value: 0.0 },
   // RTX 5090 CUDA Volumetric 3D-Baked PBR Texture Sets (INTERVENE.md #17 & #17b)
@@ -63,7 +80,7 @@ function valueNoise2(x, y) {
 // + hand-laid per-tile micro-tilt & recessed grout bevel normalMap (INTERVENE.md #13!)
 function makeTileTextures(THREE, opts) {
   const {
-    size = 512, tiles = 8, baseRGB, varRGB, groutRGB, speckle = 4,
+    continuous = false, size = 512, tiles = 8, baseRGB, varRGB, groutRGB, speckle = 4,
     tileRough = 0.14, roughVar = 0.08, groutRough = 0.93, tiltAmp = 0.055,
   } = opts;
   const cAlb = makeCanvas(size, size);
@@ -83,8 +100,8 @@ function makeTileTextures(THREE, opts) {
   const imgN = ctxN.createImageData(size, size);
   const dN = imgN.data;
   const step = size / tiles;
-  const gap = Math.max(2.0, step * 0.048);
-  const bevel = Math.max(2.0, step * 0.055);
+  const gap = continuous ? 0 : Math.max(2.0, step * 0.048);
+  const bevel = continuous ? 0 : Math.max(2.0, step * 0.055);
 
   // Precompute per-tile random hand-laid tilt & glaze roughness variation
   const tileTiltX = new Float32Array(tiles * tiles);
@@ -110,7 +127,8 @@ function makeTileTextures(THREE, opts) {
       const rv = Math.min(0.85, Math.max(0.06, tileRough + (h3 - 0.5) * roughVar));
       const rByte = Math.round(rv * 255);
       ctxR.fillStyle = `rgb(${rByte},${rByte},${rByte})`;
-      ctxR.fillRect(x0 + 0.5, y0 + 0.5, w - 1.0, w - 1.0);
+      if(continuous) ctxR.fillRect(x0,y0,w,w);
+      else ctxR.fillRect(x0 + 0.5, y0 + 0.5, w - 1.0, w - 1.0);
 
       // Hand-laid tile micro-tilt (+/- ~1.5 deg) so window streaks facet authentically across tiles!
       tileTiltX[ty * tiles + tx] = (h3 - 0.5) * 2.0 * tiltAmp;
@@ -122,10 +140,10 @@ function makeTileTextures(THREE, opts) {
   const halfGap = gap * 0.5;
   for (let py = 0; py < size; py++) {
     const ty = Math.min(tiles - 1, Math.floor(py / step));
-    const ly = py - ty * step;
+    const ly = py + .5 - ty * step;
     for (let px = 0; px < size; px++) {
       const tx = Math.min(tiles - 1, Math.floor(px / step));
-      const lx = px - tx * step;
+      const lx = px + .5 - tx * step;
       const idx = (py * size + px) * 4;
 
       const dLeft = lx - halfGap;
@@ -166,7 +184,7 @@ function makeTileTextures(THREE, opts) {
   const roughImg = ctxR.getImageData(0, 0, size, size);
   for (let py = 0; py < size; py++) for (let px = 0; px < size; px++) {
     const i = (py*size+px)*4, tx=Math.floor(px/step), ty=Math.floor(py/step);
-    const lx=px%step, ly=py%step;
+    const lx=px%step+.5, ly=py%step+.5;
     const ceramic=lx>halfGap && lx<step-halfGap && ly>halfGap && ly<step-halfGap;
     const kiln=valueNoise2(px*0.055+tx*9.1,py*0.055+ty*7.3)-0.5;
     const micro=hash2(px+1.7,py+9.3)-0.5;
@@ -176,6 +194,16 @@ function makeTileTextures(THREE, opts) {
       img.data[i+ch]=Math.max(0,Math.min(255,img.data[i+ch]+pigment));
       roughImg.data[i+ch]=Math.max(15,Math.min(250,roughImg.data[i+ch]+glaze));
     }
+  }
+  const normalMap = new THREE.CanvasTexture(cNorm);
+  normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.anisotropy = 8;
+
+  if(opts.packGlaze){
+    const packed=glazeTexture(THREE,img.data,roughImg.data,size,size);
+    packed.wrapS=packed.wrapT=THREE.RepeatWrapping;
+    return {map:packed,normalMap};
   }
   ctxA.putImageData(img,0,0); ctxR.putImageData(roughImg,0,0);
 
@@ -189,17 +217,27 @@ function makeTileTextures(THREE, opts) {
   roughnessMap.colorSpace = THREE.NoColorSpace;
   roughnessMap.anisotropy = 8;
 
-  const normalMap = new THREE.CanvasTexture(cNorm);
-  normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping;
-  normalMap.colorSpace = THREE.NoColorSpace;
-  normalMap.anisotropy = 8;
-
   return { map, roughnessMap, normalMap };
 }
 
-// 25x25mm glazed mosaic pool floor with 6 dark-cobalt Olympic lane lines + per-tile roughnessMap & grout recess!
+function glazeTexture(THREE,pixels,rough,w,h){
+  // Store linear glaze roughness in the unused alpha of the opaque
+  // basin tiles. Upload bytes directly to avoid canvas premultiplication.
+  for(let i=0;i<pixels.length;i+=4)pixels[i+3]=rough[i];
+  const map=new THREE.DataTexture(new Uint8Array(pixels.buffer),w,h);
+  map.colorSpace=THREE.SRGBColorSpace;
+  map.flipY=true;
+  map.magFilter=THREE.LinearFilter;
+  map.minFilter=THREE.LinearMipmapLinearFilter;
+  map.generateMipmaps=true;
+  map.anisotropy=8;
+  map.needsUpdate=true;
+  return map;
+}
+
+// 250 mm glazed ceramic pool floor with 6 dark-cobalt Olympic lane lines + per-tile roughnessMap & grout recess!
 function makePoolFloorTexture(THREE) {
-  const w = 1024, h = 512;
+  const w = 1000, h = 500;
   const c = makeCanvas(w, h);
   const ctx = c.getContext('2d');
   const cr = makeCanvas(w, h);
@@ -214,20 +252,20 @@ function makePoolFloorTexture(THREE) {
   ctxB.fillStyle = '#484848';
   ctxB.fillRect(0, 0, w, h);
 
-  const nx = 160, ny = 80;
+  const nx = 100, ny = 50;
   const dx = w / nx, dy = h / ny;
   for (let iy = 0; iy < ny; iy++) {
     for (let ix = 0; ix < nx; ix++) {
       const rnd = hash2(ix * 7.3, iy * 13.1);
       const rnd2 = hash2(ix * 31.7 + 2.1, iy * 19.3 + 5.4);
-      const r = Math.round(166 + (rnd - 0.5) * 22);
-      const g = Math.round(212 + (rnd - 0.5) * 20);
-      const b = Math.round(218 + (rnd - 0.5) * 18);
+      const r = Math.round(basinGlaze.floor[0] + (rnd - 0.5) * 22);
+      const g = Math.round(basinGlaze.floor[1] + (rnd - 0.5) * 20);
+      const b = Math.round(basinGlaze.floor[2] + (rnd - 0.5) * 18);
       ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.fillRect(ix * dx + 0.6, iy * dy + 0.6, dx - 1.2, dy - 1.2);
+      ctx.fillRect(ix*dx, iy*dy, dx, dy);
       const rv = Math.round((0.12 + rnd2 * 0.14) * 255);
       ctxR.fillStyle = `rgb(${rv},${rv},${rv})`;
-      ctxR.fillRect(ix * dx + 0.7, iy * dy + 0.7, dx - 1.4, dy - 1.4);
+      ctxR.fillRect(ix*dx, iy*dy, dx, dy);
       const bv = Math.round(212 + (rnd - 0.5) * 26);
       ctxB.fillStyle = `rgb(${bv},${bv},${bv})`;
       ctxB.fillRect(ix * dx + 0.6, iy * dy + 0.6, dx - 1.2, dy - 1.2);
@@ -247,60 +285,29 @@ function makePoolFloorTexture(THREE) {
     ctx.fillRect(xEnd - tBarW * 0.5, cy - tBarH * 0.5, tBarW, tBarH);
   }
 
-  const map = new THREE.CanvasTexture(c);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 8;
-  const roughnessMap = new THREE.CanvasTexture(cr);
-  roughnessMap.colorSpace = THREE.NoColorSpace;
-  roughnessMap.anisotropy = 8;
+  const map=glazeTexture(THREE,ctx.getImageData(0,0,w,h).data,ctxR.getImageData(0,0,w,h).data,w,h);
   const bumpMap = new THREE.CanvasTexture(cb);
   bumpMap.anisotropy = 4;
-  return { map, roughnessMap, bumpMap };
+  return { map, bumpMap };
 }
 
-function makePlasterTextures(THREE, baseRGB, grain = 10) {
-  const size = 512;
-  const cA = makeCanvas(size, size);
-  const ctxA = cA.getContext('2d');
-  const cB = makeCanvas(size, size);
-  const ctxB = cB.getContext('2d');
-
-  ctxA.fillStyle = `rgb(${baseRGB[0]},${baseRGB[1]},${baseRGB[2]})`;
-  ctxA.fillRect(0, 0, size, size);
-  ctxB.fillStyle = 'rgb(140,140,140)';
-  ctxB.fillRect(0, 0, size, size);
-
-  const imgA = ctxA.getImageData(0, 0, size, size);
-  const imgB = ctxB.getImageData(0, 0, size, size);
-  const dA = imgA.data, dB = imgB.data;
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const u = (x / size) * Math.PI * 2;
-      const v = (y / size) * Math.PI * 2;
-      const wave = Math.sin(u * 2 + Math.cos(v * 3)) * 0.35 + Math.cos(v * 5 - Math.sin(u * 4)) * 0.25;
-      const fine = (hash2(x * 0.73, y * 0.73) - 0.5) * 1.1;
-      const delta = (wave * 0.5 + fine) * grain;
-      const idx = (y * size + x) * 4;
-      dA[idx]     = Math.min(255, Math.max(0, baseRGB[0] + delta));
-      dA[idx + 1] = Math.min(255, Math.max(0, baseRGB[1] + delta));
-      dA[idx + 2] = Math.min(255, Math.max(0, baseRGB[2] + delta * 0.92));
-      const bv = Math.min(255, Math.max(0, 140 + delta * 3.8));
-      dB[idx] = dB[idx + 1] = dB[idx + 2] = bv;
-    }
+// One repeat per lay of a three-strand line. Both ends of the height
+// field wrap so the relief remains continuous through the hanging coil.
+function ropeTexture(THREE) {
+  const c=makeCanvas(128,128), ctx=c.getContext('2d'), img=ctx.createImageData(128,128);
+  for(let y=0;y<128;y++) for(let x=0;x<128;x++) {
+    const a=2*Math.PI*(x+y)/128;
+    const strand=Math.pow(Math.abs(Math.cos(1.5*a)),0.44);
+    const fiber=Math.cos(a*27+2*Math.sin(y*Math.PI/64));
+    const i=(y*128+x)*4;
+    const v=108+125*strand+10*fiber+10*hash2(x,y);
+    img.data.set([v,v,v,255],i);
   }
-  ctxA.putImageData(imgA, 0, 0);
-  ctxB.putImageData(imgB, 0, 0);
-
-  const map = new THREE.CanvasTexture(cA);
-  map.wrapS = map.wrapT = THREE.RepeatWrapping;
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 8;
-
-  const bumpMap = new THREE.CanvasTexture(cB);
-  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.anisotropy = 4;
-  return { map, bumpMap };
+  ctx.putImageData(img,0,0);
+  const tex=new THREE.CanvasTexture(c);
+  tex.wrapS=tex.wrapT=THREE.RepeatWrapping;
+  tex.anisotropy=8;
+  return tex;
 }
 
 function makeBlockNumbersTexture(THREE) {
@@ -428,13 +435,27 @@ function loadEmbeddedTexture(THREE, uri, opts = {}) {
 
 // Master world-space GLSL library: SAFE sstep() (zero reversed smoothstep UB on D3D11!),
 // 3-scale rotated noise, causal architectural traces, organic solar caustics, and separated RTX 5090 GI!
+const slotBounds=key=>SPEC.annexRoof[key].map(v=>v.toFixed(5)).join(',');
 const WORLD_TRACE_GLSL = /* glsl */`
+${ceramicGLSL}
+float openingDistance(vec2 p) {
+  const vec4 rear=vec4(${slotBounds('rear')});
+  const vec4 front=vec4(${slotBounds('front')});
+  return min(length(max(abs(p-rear.xy)-rear.zw,0.)),
+             length(max(abs(p-front.xy)-front.zw,0.)));
+}
+uniform float uRain,uWet;
 uniform float uTime;
 uniform float uRuin;
 uniform float uVariant; // 0.0 = Variant A (Arched Windows), 1.0 = Variant B (Portholes + Vault Skylight)
 uniform float uBounceOn;
 uniform float uCausticsOn;
 uniform float uHasBakedGI;
+uniform sampler2D uDeckSun;
+uniform sampler2D uPoolSun;
+uniform vec4 uSunBounds;
+uniform mat4 uSunMatrix;
+uniform vec3 uIncidentSun;
 uniform vec3 uSunToInUse;
 uniform vec3 uSunToRuin;
 uniform sampler2D uInUseSkyMap;
@@ -443,6 +464,14 @@ uniform sampler2D uRuinSkyMap;
 uniform sampler2D uRuinBounceMap;
 uniform vec4 uGIScales;
 uniform sampler2D uDeckReflMap;
+uniform mat4 uDeckVP;
+vec2 deckCaptureUV(vec3 world){
+  vec3 ray=world-cameraPosition;
+  // A virtual point one metre below the tile approximates the depth
+  // of the reflected benches, rails and lower window surrounds.
+  vec4 clip=uDeckVP*vec4(world+ray/max(.3,abs(ray.y)),1.);
+  return clip.xy/max(.001,clip.w)*.5+.5;
+}
 uniform float uDeckReflOn;
 uniform sampler2D uVolAlb;
 uniform sampler2D uVolNrm;
@@ -452,6 +481,7 @@ uniform sampler2D uDebrisAlb;
 uniform sampler2D uDebrisNrm;
 uniform sampler2D uDebrisRma;
 uniform float uHasVolDebris;
+uniform vec4 uDeckCharts[4];
 uniform int uMatClass; // 0=generic, 1=vault/rib, 2=wall, 3=deck, 4=poolFloor, 5=poolWall, 6=metal, 7=mosaic, 8=tower
 uniform float uHasUV2Mat;
 uniform float uIsGlazedTile;
@@ -499,65 +529,6 @@ float fbmWorld(vec3 p) {
   return v;
 }
 
-// Organic non-grid caustic filament network (dual-layer warped wave interference)
-float organicCaustic(vec2 p, float t) {
-  vec2 q1 = p * 1.15 + vec2(t * 0.28, -t * 0.19);
-  vec2 q2 = mat2(0.82, -0.57, 0.57, 0.82) * p * 1.55 + vec2(-t * 0.22, t * 0.31);
-  vec2 w1 = vec2(sin(q1.y * 1.7 + t * 0.6), cos(q1.x * 1.6 - t * 0.5)) * 0.44;
-  vec2 w2 = vec2(cos(q2.y * 1.9 - t * 0.45), sin(q2.x * 1.8 + t * 0.55)) * 0.38;
-  float a = abs(sin((q1.x + w1.x) * 2.1) + cos((q1.y + w1.y) * 2.1));
-  float b = abs(sin((q2.x + w2.x) * 2.4) + cos((q2.y + w2.y) * 2.4));
-  float c1 = pow(clamp(1.0 - a * 0.55, 0.0, 1.0), 4.0);
-  float c2 = pow(clamp(1.0 - b * 0.55, 0.0, 1.0), 4.2);
-  float nMod = 0.52 + 0.48 * vnoise3(vec3(p * 0.55, t * 0.15));
-  return clamp((c1 + c2 * 0.95 + c1 * c2 * 1.7) * nMod, 0.0, 2.3);
-}
-
-// Exact geometric aperture test:
-//   Variant A (uVariant < 0.5): 6 tall Soviet arched windows on North wall
-//   Variant B (uVariant >= 0.5): 6 Ø3.6m round portholes + continuous barrel-vault skylight strip
-float portholeRayMask(vec3 P, vec3 sunTo) {
-  float best = 0.0;
-  if (sunTo.z > 0.05 && P.z >= 0.0) {
-    float tHit = P.z / sunTo.z;
-    vec3 W = P - sunTo * tHit;
-    if (uVariant < 0.5) {
-      // Variant A: 6 tall arched windows (halfW=1.73, sillY=1.22, archSpringY=4.10, R=1.73)
-      for (int i = 0; i < 6; i++) {
-        float cx = 4.5 + float(i) * 5.4;
-        float dx = abs(W.x - cx);
-        float inRect = sstep(1.75, 1.62, dx) * sstep(1.18, 1.28, W.y) * sstep(4.18, 4.02, W.y);
-        float inArch = sstep(1.75, 1.62, length(vec2(W.x - cx, W.y - 4.10))) * sstep(4.02, 4.16, W.y);
-        float openA = max(inRect, inArch);
-        float mX = sstep(0.025, 0.075, abs(dx - 0.62)) * sstep(0.02, 0.06, dx);
-        float mY = sstep(0.03, 0.08, abs(W.y - 4.10));
-        best = max(best, openA * (0.48 + 0.52 * mX * mY));
-      }
-    } else {
-      // Variant B: 6 circular portholes (R=1.46, cy=4.49 — exact equal 4-sided margins!)
-      for (int i = 0; i < 6; i++) {
-        float cx = 4.5 + float(i) * 5.4;
-        float d = length(vec2(W.x - cx, W.y - 4.49));
-        float circleOpen = sstep(1.48, 1.35, d);
-        float mX = sstep(0.025, 0.08, abs(abs(W.x - cx) - 0.76)) * sstep(0.025, 0.08, abs(W.x - cx));
-        best = max(best, circleOpen * (0.44 + 0.56 * mX));
-      }
-    }
-  }
-  // Variant B overhead continuous barrel-vault skylight strip [x=4.5..31.5, z=8.15..12.15] at y~12.00!
-  if (uVariant >= 0.5 && sunTo.y < -0.08 && P.y < 11.95) {
-    float tSky = (12.00 - P.y) / (-sunTo.y);
-    vec3 S = P - sunTo * tSky;
-    float inX = sstep(4.45, 4.75, S.x) * sstep(31.55, 31.25, S.x);
-    float inZ = sstep(8.10, 8.38, S.z) * sstep(12.20, 11.92, S.z);
-    // Transverse concrete vault ribs every 2.7m across the skylight strip
-    float ribMod = abs(fract((S.x - 1.8) / 2.7 + 0.5) - 0.5) * 2.7;
-    float ribShadow = sstep(0.14, 0.24, ribMod);
-    best = max(best, inX * inZ * ribShadow * 0.92);
-  }
-  return best;
-}
-
 float nearestPortholeDistX(float x) {
   float d = 99.0;
   for (int i = 0; i < 6; i++) d = min(d, abs(x - (4.5 + float(i) * 5.4)));
@@ -567,11 +538,11 @@ float nearestPortholeDistX(float x) {
 // Discrete leaky roof-rib joints (rhythm of heavy-decay zones vs intact zones — NEVER uniform!)
 float leakJointMask(float x) {
   float m = 0.0;
-  m = max(m, exp(-pow((x - 7.2) / 0.65, 2.0)) * 0.95);
-  m = max(m, exp(-pow((x - 12.6) / 0.85, 2.0)) * 1.00);
-  m = max(m, exp(-pow((x - 18.0) / 0.55, 2.0)) * 0.72);
-  m = max(m, exp(-pow((x - 23.4) / 0.78, 2.0)) * 0.94);
-  m = max(m, exp(-pow((x - 28.8) / 0.62, 2.0)) * 0.82);
+  m = max(m, exp(-pow(abs((x - 7.2) / 0.65), 2.0)) * 0.95);
+  m = max(m, exp(-pow(abs((x - 12.6) / 0.85), 2.0)) * 1.00);
+  m = max(m, exp(-pow(abs((x - 18.0) / 0.55), 2.0)) * 0.72);
+  m = max(m, exp(-pow(abs((x - 23.4) / 0.78), 2.0)) * 0.94);
+  m = max(m, exp(-pow(abs((x - 28.8) / 0.62), 2.0)) * 0.82);
   return m;
 }
 
@@ -582,13 +553,11 @@ vec3 decodeBakedIrr(sampler2D tex, vec2 uv, float peakScale) {
 
 ${POOL_WAVE_GLSL}
 ${DRAINAGE_TOPOGRAPHY_GLSL}
+${impactGLSL(false)}
 
 // Ruin low-point puddle depth fields (synced 1:1 with water_fields.js!)
 float ruinPoolPuddleField(vec3 wp) {
   return ruinBasinWaterDepth(wp.xz);
-}
-float ruinDeckPuddleField(vec3 wp) {
-  return ruinDeckWaterDepth(wp.xz);
 }
 
 // Texture lane iter17: stochastic triangular patches. Adjacent triangles share
@@ -650,16 +619,24 @@ vec3 volTangentToWorld(vec3 tnrm, vec3 wn, out vec2 projUV) {
 }
 `;
 
+let directLights;
 function enhanceArchitecturalMaterial(mat, matClass, hasUV2 = true, isGlazedTile = false) {
   mat.userData.matClass = matClass;
-  mat.customProgramCacheKey = () => 'textures-iter17-class-' + matClass;
+  mat.customProgramCacheKey = () => 'textures-iter17-class-' + matClass + '-' + (mat.userData.uvScale || 0);
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uRain=SHARED_UNIFORMS.uRain;
+    shader.uniforms.uWet=SHARED_UNIFORMS.uWet;
     shader.uniforms.uTime = SHARED_UNIFORMS.uTime;
     shader.uniforms.uRuin = SHARED_UNIFORMS.uRuin;
     shader.uniforms.uVariant = SHARED_UNIFORMS.uVariant;
     shader.uniforms.uBounceOn = SHARED_UNIFORMS.uBounceOn;
     shader.uniforms.uCausticsOn = SHARED_UNIFORMS.uCausticsOn;
     shader.uniforms.uHasBakedGI = SHARED_UNIFORMS.uHasBakedGI;
+    shader.uniforms.uDeckSun=SHARED_UNIFORMS.uDeckSun;
+    shader.uniforms.uPoolSun = SHARED_UNIFORMS.uPoolSun;
+    shader.uniforms.uSunBounds = SHARED_UNIFORMS.uSunBounds;
+    shader.uniforms.uSunMatrix = SHARED_UNIFORMS.uSunMatrix;
+    shader.uniforms.uIncidentSun = SHARED_UNIFORMS.uIncidentSun;
     shader.uniforms.uSunToInUse = SHARED_UNIFORMS.uSunToInUse;
     shader.uniforms.uSunToRuin = SHARED_UNIFORMS.uSunToRuin;
     shader.uniforms.uInUseSkyMap = SHARED_UNIFORMS.uInUseSkyMap;
@@ -667,6 +644,7 @@ function enhanceArchitecturalMaterial(mat, matClass, hasUV2 = true, isGlazedTile
     shader.uniforms.uRuinSkyMap = SHARED_UNIFORMS.uRuinSkyMap;
     shader.uniforms.uRuinBounceMap = SHARED_UNIFORMS.uRuinBounceMap;
     shader.uniforms.uGIScales = SHARED_UNIFORMS.uGIScales;
+    shader.uniforms.uDeckVP=SHARED_UNIFORMS.uDeckVP;
     shader.uniforms.uDeckReflMap = SHARED_UNIFORMS.uDeckReflMap;
     shader.uniforms.uDeckReflOn = SHARED_UNIFORMS.uDeckReflOn;
     // Bind strictly relevant volumetric 3D-baked PBR maps per matClass (keeps total units <= 15!)
@@ -682,6 +660,7 @@ function enhanceArchitecturalMaterial(mat, matClass, hasUV2 = true, isGlazedTile
     shader.uniforms.uDebrisRma = SHARED_UNIFORMS.uDebrisRma;
     shader.uniforms.uHasVolDebris = { value: hasDebrisClass ? 1.0 : 0.0 };
     shader.uniforms.uMatClass = { value: matClass };
+    shader.uniforms.uDeckCharts=SHARED_UNIFORMS.uDeckCharts;
     shader.uniforms.uHasUV2Mat = { value: hasUV2 ? 1.0 : 0.0 };
     shader.uniforms.uIsGlazedTile = { value: isGlazedTile ? 1.0 : 0.0 };
 
@@ -693,20 +672,120 @@ varying vec3 vWorldNorm;
 varying vec2 vBakedUv2;
 varying vec4 vClipPos;`)
       .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>
-vec4 wp4 = modelMatrix * vec4(transformed, 1.0);
+vec4 localPoint = vec4(transformed,1.);
+vec3 localNormal = objectNormal;
+#ifdef USE_INSTANCING
+  localPoint = instanceMatrix*localPoint;
+  mat3 basis = mat3(instanceMatrix);
+  vec3 scale2=vec3(dot(basis[0],basis[0]),dot(basis[1],basis[1]),dot(basis[2],basis[2]));
+  localNormal=basis*(localNormal/max(scale2,vec3(1.e-9)));
+#endif
+vec4 wp4 = modelMatrix * localPoint;
 vWorldPos = wp4.xyz;
-vWorldNorm = normalize(mat3(modelMatrix) * objectNormal);
-vBakedUv2 = uv2;`)
+vWorldNorm = normalize(mat3(modelMatrix) * localNormal);
+vBakedUv2 = uv2;
+${mat.userData.uvScale ? `
+// World-aligned ceramic seams share the pitch of the exported material.
+vec3 axis = abs(vWorldNorm);
+vec2 tileUV = (axis.y > 0.5 ? vWorldPos.xz :
+              (axis.x > 0.5 ? vWorldPos.zy : vWorldPos.xy)) * ${mat.userData.uvScale};
+vMapUv = tileUV;
+vNormalMapUv = tileUV;
+#ifdef USE_ROUGHNESSMAP
+vRoughnessMapUv = tileUV;
+#endif` : ''}`)
       .replace('#include <project_vertex>', `#include <project_vertex>
 vClipPos = gl_Position;`);
 
     shader.fragmentShader = shader.fragmentShader
+      .replace('#include <lights_fragment_begin>',directLights)
+      .replace('#include <shadowmap_pars_fragment>', `#include <shadowmap_pars_fragment>
+bool washRoom(vec3 p){
+  return p.x>=11.35 && p.x<=17.25 && p.z>=24.08 && p.z<=28.31;
+}
+#if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+float apertureShadow(sampler2D depthMap, vec2 size, float bias, float radius, vec4 coord) {
+  if(uMatClass==3 && vWorldNorm.y>.99 && abs(vWorldPos.y-.30)<.015 && vWorldPos.z<20. && vWorldPos.z>0.){
+    vec2 uv=vWorldPos.xz/vec2(36.,20.);
+    vec2 h=vec2(.65/1152.,.65/640.);
+    return .25*(texture2D(uDeckSun,uv+h).r+texture2D(uDeckSun,uv-h).r+
+                texture2D(uDeckSun,uv+vec2(h.x,-h.y)).r+texture2D(uDeckSun,uv+vec2(-h.x,h.y)).r);
+  }
+  bool floorSun = uMatClass==4 && uRuin>0.82;
+  // Test the north-facing doorway before rejecting rays at the roof.
+  // Full-height masonry otherwise leaks direct sun at shadow-map bias distances.
+  vec3 sunTo = normalize(mix(uSunToInUse,uSunToRuin,uRuin));
+  bool annexRoof=false;
+  if(vWorldPos.z>20.01 && vWorldPos.z<28.3 && vWorldPos.y<3.30 && sunTo.z>.01){
+    float t=(vWorldPos.z-20.)/sunTo.z;
+    vec2 atDoor=vWorldPos.xy-sunTo.xy*t;
+    float dx=abs(mod(atDoor.x-4.5+5.4,10.8)-5.4);
+    float penumbra=.025+t*.025;
+    if(dx>1.02+penumbra || atDoor.y>2.8+penumbra){
+      if(vWorldPos.x<11.35 || vWorldPos.x>17.25) return 0.;
+      // The south facade is a single-sided finish facing into the hall.
+      // A roof slot beyond it cannot see the solar disc below the eaves.
+      // Leave partial coverage at the roofline to the shadow map.
+      float spread=.025*t*length(vec2(1.,sunTo.y/sunTo.z));
+      if(atDoor.x>spread && atDoor.x<${SPEC.hall.lengthX.toFixed(2)}-spread &&
+         atDoor.y+spread<${SPEC.hall.springingY.toFixed(3)}) return 0.;
+      annexRoof=true;
+    }
+  }
+  // The projected solar disc covers several slender mullions at grazing
+  // incidence. Resolve their partial visibility on the receiver plane.
+  float travel=(3.30-vWorldPos.y)/max(.01,-sunTo.y);
+  if(!annexRoof){
+    const float curve=${((SPEC.hall.apexY-SPEC.hall.springingY)/100).toFixed(6)};
+    float a=curve*sunTo.z*sunTo.z;
+    float b=-sunTo.y-2.*curve*(vWorldPos.z-10.)*sunTo.z;
+    float c=vWorldPos.y-${SPEC.hall.apexY.toFixed(2)}+curve*(vWorldPos.z-10.)*(vWorldPos.z-10.);
+    float roof=(-b+sqrt(max(0.,b*b-4.*a*c)))/(2.*a);
+    vec2 hit=vWorldPos.xz-sunTo.xz*roof;
+    vec2 margin=vec2(.025*roof+.05)/vec2(1.,max(.1,-sunTo.y));
+    vec2 lower=vec2(${SPEC.skylight.xMin},${SPEC.skylight.zMin})-margin;
+    vec2 upper=vec2(${SPEC.skylight.xMax},${SPEC.skylight.zMax})+margin;
+    if(!floorSun && (uVariant<.5 || roof<=0. || any(lessThan(hit,lower)) || any(greaterThan(hit,upper))))
+      return getShadow(depthMap,size,bias,radius,coord);
+    travel=min(roof,vWorldPos.z/max(.01,sunTo.z));
+  }else{
+    // Cull the disc only when it misses a solid roof aperture entirely.
+    // The shadow map still resolves the jambs, bars and partial penumbra.
+    // Expand the projected solar disc for the oblique horizontal plane
+    // and for the actual centimetre bevel on each concrete reveal.
+    vec2 atSlab=vWorldPos.xz-sunTo.xz*travel;
+    float margin=.024+travel*.025/max(.01,-sunTo.y-.025);
+    if(openingDistance(atSlab)>margin) return 0.;
+  }
+  vec3 sc = coord.xyz/coord.w;
+  vec2 rotor = vec2(1.,0.);
+  float visibility = 0.;
+  // Move the depth comparison along the receiving plane, so oblique
+  // rays do not treat their own tile as a blocker.
+  vec3 n = normalize(vWorldNorm);
+  // Orthographic axes are perpendicular. Undo their scale without
+  // evaluating a matrix inverse per pixel.
+  vec3 slope = (mat3(uSunMatrix)*n)*vec3(2500.,1296.,7396.);
+  if(abs(slope.z)<0.0001) return getShadow(depthMap,size,bias,radius,coord);
+  for(int i=0;i<48;i++){
+    vec2 offset = rotor*sqrt((float(i)+0.5)/48.0)*travel*0.0245/vec2(50.,36.);
+    float depth = unpackRGBAToDepth(texture2D(depthMap,sc.xy+offset));
+    visibility += step(sc.z+bias-dot(slope.xy,offset)/slope.z,depth)/48.;
+    rotor=mat2(-0.737369,0.67549,-0.67549,-0.737369)*rotor;
+  }
+  return visibility;
+}
+#endif`)
       .replace('#include <common>', `#include <common>\n${WORLD_TRACE_GLSL.replace('uniform int uMatClass;', 'const int uMatClass = ' + matClass + ';')}`)
       .replace('#include <color_fragment>', `#include <color_fragment>
 // =====================================================================
 // CAUSAL ARCHITECTURAL TRACES (LOGIC-CHECK.md — BOTH 1986 & RUIN!)
 // =====================================================================
 vec3 wp = vWorldPos;
+// The long tiled wall crosses the privacy partition. The shower side
+// has the cooler glaze specified by the reference ceramic palette.
+if(uMatClass==2 && uIsGlazedTile>0.5 && washRoom(wp))
+  diffuseColor.rgb *= vec3(0.772,0.858,0.842);
 vec3 wn = normalize(vWorldNorm);
 float nMacro = fbmWorld(wp * 0.22);
 float nMid   = fbmWorld(wp * 0.88 + vec3(5.2, 1.7, 9.3));
@@ -719,6 +798,63 @@ float causalPeel = 0.0;
 float causalDebris = 0.0;
 float causalLeafDrift = 0.0;
 float ceramicLoss = 0.0;
+float jointMask=0.;
+float groutDamage=0.;
+float basinFilmDepth=-2.;
+if(uMatClass==4 && uRuin>0. && uVariant>.5)
+  basinFilmDepth=ruinPoolPuddleField(wp);
+vec3 jointSlope=vec3(0.);
+${mat.userData.uvScale || matClass===4 ? `
+  const float pitch=${matClass===4 || matClass===5?'SMALL_PITCH':'LARGE_PITCH'};
+  const float gap=${matClass===4 || matClass===5?'SMALL_JOINT':'LARGE_JOINT'};
+  const float shoulder=${matClass===4 || matClass===5?'SMALL_LIP':'LARGE_LIP'};
+  vec3 axisTile=abs(wn);
+  vec2 ceramicPoint=axisTile.y>.5?wp.xz:(axisTile.x>.5?wp.zy:wp.xy);
+  vec2 grid=ceramicPoint/pitch;
+  vec2 footprint=fwidth(grid);
+  // Grout is porous. Repeated wetting damages the edges first. Rain
+  // exposure follows the open slots and the established basin film.
+  float cycles=0.;
+  if(uMatClass==2){
+    float splash=washRoom(wp) ? sstep(2.25,.55,wp.y)*sstep(25.,27.7,wp.z) : 0.;
+    float sill=sstep(.55,.10,wp.z)*sstep(1.94,.44,nearestPortholeDistX(wp.x));
+    cycles=max(max(splash,sill),sstep(1.2,.30,wp.y));
+  }else if(uMatClass==3){
+    cycles=wp.z>20. ? sstep(.20,0.,openingDistance(wp.xz)) :
+      sstep(2.4,.15,wp.z)*sstep(1.65,.43,nearestPortholeDistX(wp.x));
+  }else if(uMatClass==4){
+    cycles=sstep(-.32,.08,basinFilmDepth)*uVariant;
+  }else if(uMatClass==5){
+    float footY=-1.4-3.1*clamp((wp.x-12.)/13.,0.,1.);
+    cycles=max(sstep(.45,.015,abs(wp.y+.08)),sstep(.52,.03,wp.y-footY));
+  }
+  float pixelSpan=max(footprint.x,footprint.y)*pitch;
+  float detail=1.-smoothstep(.003,.022,pixelSpan);
+  float age=cycles*uRuin;
+  float sandy=vnoise3(wp*153.);
+  float weakness=.45*vnoise3(wp*17.+9.)+.32*vnoise3(wp*53.)+.23*sandy;
+  float crumble=smoothstep(.75-.27*age,.83-.12*age,weakness)*age*detail;
+  float localGap=gap*(1.+.12*detail*(sandy-.5)+2.4*crumble);
+  jointMask=jointCoverage(grid,footprint,localGap/pitch);
+  groutDamage=jointMask*crumble;
+  // Use the same offsets for the glazed shoulder and the bed edge.
+
+  vec2 delta=(fract(grid+.5)-.5)*pitch;
+  vec2 tilt=lipGradient(delta,localGap,shoulder,footprint*pitch)*(1.-jointMask);
+  jointSlope=axisTile.y>.5 ? vec3(tilt.x,0.,tilt.y) :
+             (axisTile.x>.5 ? vec3(0.,tilt.y,tilt.x) : vec3(tilt,0.));
+  vec3 bed=${matClass===4 ? 'vec3(.369,.665,.715)' : 'diffuseColor.rgb'};
+  float kiln=hash31(vec3(floor(grid),17.));
+  float pores=(sandy-.5)*detail;
+  vec3 mortar=bed*(.48+.08*nFine+.22*pores)*(1.-age*(.16+.34*weakness));
+  diffuseColor.rgb*=1.+.078*(kiln-.5)+.032*pores;
+  diffuseColor.rgb=mix(diffuseColor.rgb,mortar,jointMask);
+  // Small chips expose the unglazed clay at the fractured edge.
+  float edge=min(abs(delta.x),abs(delta.y))-.5*localGap;
+  float bare=crumble*(1.-jointMask)*sstep(.004,0.,edge);
+  diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.34,.30,.23),bare);
+  groutDamage=max(groutDamage,bare);
+` : ''}
 float volMicroAO = 1.0;
 float volRoughTarget = 0.85;
 float volRoughW = 0.0;
@@ -726,7 +862,9 @@ vec3 volWorldNorm = wn;
 float volNormW = 0.0;
 
 // 1. DECK (uMatClass == 3): Wet pool margins, footpaths, drip rings & Ruin rain fans/leak rings/puddle rims
-float deckFilmWet = 0.0;
+float deckFilmWet = 0.0, pooled=0.;
+vec2 rippleUV=vec2(0.);
+float rainCover = 0.0;
 if (uMatClass == 3) {
   float dxP = max(5.5 - wp.x, max(wp.x - 30.5, 0.0));
   float dzP = max(3.75 - wp.z, max(wp.z - 16.25, 0.0));
@@ -734,16 +872,17 @@ if (uMatClass == 3) {
 
   // 1986 IN-USE: natural swimmer-use wet deck margins (irregular scalloped splash rim, ladder drip trails,
   // starting-block splash zones, diving tower drip & West changing-room wet foot-traffic path — ZERO geometric ovals!)
+  if(uRuin<1.){
   float rimNoise = drFbm(wp.xz * 0.62 + vec2(2.1, 4.7));
   float fineSplash = drNoise(wp.xz * 2.95 + vec2(8.3, 1.9));
   float wetSplash = sstep(2.15 + (rimNoise - 0.45) * 1.65 + (fineSplash - 0.5) * 0.45, 0.04, distPool);
   float rimSheen = sstep(0.55 + (fineSplash - 0.5) * 0.25, 0.01, distPool);
 
   // Narrow irregular dripping water trails from the 4 ladders heading toward benches/changing rooms
-  float ladN1 = exp(-pow((wp.x - 8.0 + (nMid - 0.5) * 0.6) / 0.85, 2.0)) * sstep(0.7, 2.2, wp.z) * sstep(3.8, 2.8, wp.z);
-  float ladN2 = exp(-pow((wp.x - 24.0 + (nMid - 0.5) * 0.6) / 0.85, 2.0)) * sstep(0.7, 2.2, wp.z) * sstep(3.8, 2.8, wp.z);
-  float ladS1 = exp(-pow((wp.x - 8.0 + (nMid - 0.5) * 0.6) / 0.90, 2.0)) * sstep(19.2, 17.6, wp.z) * sstep(16.1, 17.0, wp.z);
-  float ladS2 = exp(-pow((wp.x - 24.0 + (nMid - 0.5) * 0.6) / 0.90, 2.0)) * sstep(19.2, 17.6, wp.z) * sstep(16.1, 17.0, wp.z);
+  float ladN1 = exp(-pow(abs((wp.x - 8.0 + (nMid - 0.5) * 0.6) / 0.85), 2.0)) * sstep(0.7, 2.2, wp.z) * sstep(3.8, 2.8, wp.z);
+  float ladN2 = exp(-pow(abs((wp.x - 24.0 + (nMid - 0.5) * 0.6) / 0.85), 2.0)) * sstep(0.7, 2.2, wp.z) * sstep(3.8, 2.8, wp.z);
+  float ladS1 = exp(-pow(abs((wp.x - 8.0 + (nMid - 0.5) * 0.6) / 0.90), 2.0)) * sstep(19.2, 17.6, wp.z) * sstep(16.1, 17.0, wp.z);
+  float ladS2 = exp(-pow(abs((wp.x - 24.0 + (nMid - 0.5) * 0.6) / 0.90), 2.0)) * sstep(19.2, 17.6, wp.z) * sstep(16.1, 17.0, wp.z);
   float towerSplash = exp(-length((wp.xz - vec2(31.8, 16.9)) * vec2(0.85, 1.15)) * 0.68) * (0.55 + 0.45 * rimNoise);
   float ladderDrip = (ladN1 + ladN2 + ladS1 + ladS2) * (0.55 + 0.45 * fineSplash) + towerSplash;
 
@@ -754,47 +893,48 @@ if (uMatClass == 3) {
   float inUseWet = clamp((wetSplash * (0.58 + 0.42 * fineSplash) + rimSheen * 0.48 + ladderDrip * 0.85 + sbDrip * 0.68 + footPath * 0.65), 0.0, 1.0);
   causalWet = max(causalWet, inUseWet * (1.0 - uRuin));
 
-  // RUIN: Synced drainage-topography deck puddles + thin damp capillary shoreline + pale dried mineral tidemark!
-  float dpField = ruinDeckPuddleField(wp);
-  float inDeckPuddle = sstep(-0.01, 0.06, dpField) * uRuin;
-  float deckDampRim  = sstep(-0.18, 0.02, dpField) * (1.0 - inDeckPuddle * 0.45) * uRuin;
-  float deckEvapRing = sstep(0.055, 0.0, abs(dpField + 0.045)) * (0.55 + 0.45 * nFine) * uRuin;
-
-  // RUIN: Diagonal rainwater ingress fans below the 6 broken North portholes (wind vector +0.34x, +1.0z)
-  float shiftedX = wp.x - wp.z * 0.34;
-  float dPort = nearestPortholeDistX(shiftedX);
-  float rainFan = sstep(2.15 + (nMid - 0.5) * 0.75, 0.25, dPort)
-                * sstep(3.65, 0.35, wp.z) * sstep(0.05, 0.45, wp.z);
-  float rainRing = sstep(0.24, 0.0, abs(rainFan - 0.26)) * uRuin;
-
-  // RUIN: Damp/stain rings directly under discrete leaky vault rib joints along North & South walls
-  float leakWall = leakJointMask(wp.x) * (sstep(2.4, 0.1, wp.z) + sstep(16.8, 19.6, wp.z));
-  float leakRing = sstep(0.22, 0.0, abs(leakWall - 0.32)) * uRuin;
-
-  // RUIN: Overflow gutter grime + mineral staining near pool rim
-  float gutterGrime = sstep(1.05, 0.05, distPool) * (0.55 + 0.45 * nMid) * uRuin;
-
-  causalWet = max(causalWet, clamp(inDeckPuddle * 1.0 + deckDampRim * 0.78 + rainFan * 0.78 + leakWall * 0.68, 0.0, 1.0) * uRuin);
-  causalMold = clamp((deckDampRim * 0.55 + rainFan * 0.58 + leakWall * 0.78 + gutterGrime * 0.65) * (0.5 + 0.5 * nMid), 0.0, 1.0) * uRuin;
-  causalDust = clamp((1.0 - causalWet) * (0.45 + 0.55 * nMacro) * (0.6 + 0.4 * nFine), 0.0, 1.0) * uRuin;
-  // Causal Ruin debris: windblown birch leaf drifts under North windows (+wind vector) + gravity rubble under leaky walls/ribs!
-  float southWallBase = sstep(17.6, 19.6, wp.z) * (0.45 + 0.55 * leakJointMask(wp.x));
-  float eastWallBase = sstep(33.2, 35.6, wp.x) * (0.35 + 0.65 * nMacro);
-  float cornerDrift = sstep(4.2, 0.4, wp.z) * (0.35 + 0.65 * rainFan);
-  causalLeafDrift = clamp((rainFan * 1.05 + cornerDrift * 0.75 + gutterGrime * 0.35) * (0.45 + 0.75 * nMid), 0.0, 1.0) * uRuin;
-  causalDebris = clamp(max(causalLeafDrift, max(leakWall * 0.92, max(southWallBase * 0.72, eastWallBase * 0.55))) * (1.0 - inDeckPuddle * 0.72), 0.0, 1.0) * uRuin;
-  // Wet tiles darken subtly (clear water over glazed ceramic, NEVER black tar — INTERVENE #41!)
-  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.64, 0.61, 0.53), clamp(rainRing * 0.46 + leakRing * 0.42 + deckEvapRing * 0.72, 0.0, 0.85));
-  diffuseColor.rgb *= mix(1.0, 0.66, inDeckPuddle * uRuin);
-  diffuseColor.rgb *= mix(1.0, 0.82, deckDampRim * 0.65 * uRuin);
+  }
+  if(uRuin>0.){
+  // Old wind-driven rain deposits and dry overflow salts.
+  float fan = sstep(1.5,0.24,nearestPortholeDistX(wp.x-0.34*wp.z))
+            * sstep(3.65,0.25,wp.z) * step(0.0,wp.z) * uRuin;
+  float saltRim = sstep(0.85,0.04,distPool)*uRuin;
+  causalDust = (0.36+0.44*nMacro)*(1.0-causalWet)*uRuin;
+  causalMold = fan*nMid*0.52;
+  // A passing leaf is modelled separately. Fine debris settles behind
+  // the radiator and catches against the two feet of the bench.
+  float bay=nearestPortholeDistX(wp.x);
+  float leg=length(vec2(max(0.,abs(bay-0.85)-0.05),max(0.,abs(wp.z-0.52)-0.16)));
+  float alongWall=sstep(0.55,0.14,wp.z)*sstep(1.18,0.90,bay);
+  float trap=max(alongWall,sstep(0.32,0.02,leg));
+  float drift=drFbm(wp.xz*vec2(5.,8.));
+  causalLeafDrift=fan*trap*sstep(0.21,0.72,drift);
+  causalDebris = causalLeafDrift;
+  diffuseColor.rgb = mix(diffuseColor.rgb,vec3(0.55,0.51,0.39),saltRim*nFine*0.26);
+  if(uWet>0. && wp.y<.33 && wn.y>.8){
+    vec2 p=wp.xz;
+    float north=length(vec2(nearestPortholeDistX(p.x-.23*p.y)/1.94,(p.y-1.55)/1.39));
+    float south=length(vec2(nearestPortholeDistX(p.x+.42)/2.28,(p.y-18.29)/1.18));
+    float edge=1.-min(north,south)+.91*(drFbm(p*1.33)-.5)+.28*(drNoise(p*6.)-.5)+.11*(drNoise(p*26.)-.5);
+    float film=uWet*sstep(-.29,.12,edge);
+    pooled=uWet*sstep(-.018,.035,edge+.055*jointMask);
+    causalWet=max(causalWet,max(pooled,.55*film));
+    diffuseColor.rgb*=1.-.26*film-.24*pooled;
+    if(pooled>0. && uRain>0.){
+      vec2 slope=stormSlope(p);
+      rippleUV=(mat3(viewMatrix)*vec3(slope.x,0.,slope.y)).xy*.019*uRain*pooled;
+    }
+  }
+  }
   deckFilmWet = causalWet;
 }
 
 // 2. POOL FLOOR (uMatClass == 4): Ruin drained dirty tiles, drainage-topography puddles, evaporation rings & silt
-if (uMatClass == 4) {
-  float pField = ruinPoolPuddleField(wp);
-  float inPuddle = sstep(-0.01, 0.06, pField) * uRuin;
-  float dampRim  = sstep(-0.20, 0.02, pField) * (1.0 - inPuddle * 0.45) * uRuin;
+if (uMatClass == 4 && uRuin>0.) {
+  float pField = basinFilmDepth;
+  rainCover = smoothstep(0.0,0.055,pField)*smoothstep(0.89,0.91,uRuin);
+  float inPuddle = rainCover;
+  float dampRim  = sstep(-0.20, 0.02, pField) * (1.0 - inPuddle) * uRuin;
   float evapRing = sstep(0.060, 0.0, abs(pField + 0.050)) * (0.6 + 0.4 * nFine) * uRuin;
   float deepBias = sstep(11.0, 26.5, wp.x);
   // Windblown leaves & washed spalled tiles/silt collect along North/South wall coves & drains!
@@ -804,17 +944,20 @@ if (uMatClass == 4) {
 
   // In Ruin, drained basin tiles & Olympic lane lines are heavily faded, silted & weathered (INTERVENE.md #28: no crisp graphics!)
   float flLuma = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
-  vec3 fadedBasin = mix(diffuseColor.rgb, vec3(flLuma * 0.82 + 0.08) * vec3(0.86, 0.90, 0.84), 0.74);
-  diffuseColor.rgb = mix(diffuseColor.rgb, fadedBasin * vec3(0.62, 0.66, 0.60), uRuin * 0.88);
-  causalWet = max(causalWet, (inPuddle * 1.0 + dampRim * 0.76));
-  causalMold = clamp((dampRim * 0.68 + deepBias * 0.55 * nMid + nMacro * 0.25) * uRuin, 0.0, 1.0);
+  float grime=drFbm(wp.xz*0.38+vec2(2.1,5.3));
+  // Preserve the dark cobalt guides under the silt, as in the CUDA floor.
+  vec3 fired=diffuseColor.rgb*0.46+flLuma*vec3(0.46,0.48,0.44);
+  fired*=(0.58+0.28*grime)*mix(0.94,0.78,clamp((wp.x-12.)/13.,0.,1.));
+  diffuseColor.rgb=mix(diffuseColor.rgb,fired,uRuin);
+  causalWet = max(causalWet, max(inPuddle,dampRim * 0.76));
+  causalMold = clamp((dampRim * 0.68 + deepBias * 0.55 * nMid + nMacro * 0.25) * uRuin, 0.0, 1.0)*(1.0-inPuddle);
   causalDust = clamp((1.0 - inPuddle - dampRim * 0.5) * (0.52 + 0.48 * nMacro) * uRuin, 0.0, 1.0);
   // Missing/cracked ceramic mosaic tile patches exposing dark grey mortar bed
   float chip = sstep(0.69, 0.75, nMacro * 0.55 + nFine * 0.55 + deepBias * 0.14) * uRuin;
   diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.18, 0.20, 0.19), chip * 0.82);
   // Subtle mineral/lime evaporation dry ring around organic puddle shorelines + natural wet tile darkening beneath clear water
   diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.45, 0.44, 0.39), evapRing * 0.34);
-  diffuseColor.rgb *= mix(1.0, 0.62, inPuddle);
+
   diffuseColor.rgb *= mix(1.0, 0.84, dampRim * 0.60);
 }
 
@@ -852,19 +995,19 @@ if (uMatClass == 5) {
   float vStreak = fbmWorld(vec3(wp.x * 1.4, wp.y * 0.22, wp.z * 1.4));
   float wallDrip = sstep(0.48, 0.80, vStreak) * sstep(-4.4, 0.2, wp.y) * uRuin;
   // Ladder downward rust strictly below the 4 pool ladders
-  float ladProx = min(min(length(wp.xz - vec2(8.0, 3.75)), length(wp.xz - vec2(24.0, 3.75))),
-                      min(length(wp.xz - vec2(8.0, 16.25)), length(wp.xz - vec2(24.0, 16.25))));
-  float ladRust = sstep(0.55, 0.08, ladProx) * sstep(0.28, -0.1, wp.y) * sstep(-2.4, -0.3, wp.y);
+  float socketX = abs(min(abs(wp.x-8.0),abs(wp.x-24.0))-0.26);
+  float ladProx = length(vec2(socketX,min(abs(wp.z-3.75),abs(wp.z-16.25))));
+  float ladRust = sstep(0.16,0.025,ladProx)*sstep(0.28,-0.1,wp.y)*sstep(-1.5,-0.3,wp.y)*nFine;
   causalRust = max(causalRust, ladRust * (0.18 + 0.82 * uRuin));
   causalMold = max(causalMold, wallDrip * 0.68);
   // Bottom submerged damp capillary rise near drained basin floor & puddles
-  float floorYEst = -4.5 + sstep(25.0, 12.0, wp.x) * 3.1;
+  float floorYEst = -1.4 - clamp((wp.x-12.)/13.,0.,1.)*3.1;
   float floorRise = sstep(0.75, 0.0, wp.y - floorYEst);
   causalWet = max(causalWet, (floorRise * 0.82 + wallDrip * 0.45) * uRuin);
   // Repeated wet/dry cycles attack grout and adhesive at the former waterline,
   // ladder runoff and basin foot. Failures follow actual ceramic UV cells.
   #ifdef USE_MAP
-  vec2 ceramicGrid = vMapUv * 16.0;
+  vec2 ceramicGrid = vMapUv * 16.;
   vec2 ceramicId = floor(ceramicGrid), ceramicF = fract(ceramicGrid);
   float adhesion = fbmWorld(wp * vec3(0.73, 1.10, 0.73) + vec3(11.0, 3.0, 7.0));
   float tideAttack = exp(-abs(wp.y + 0.10) * 2.2);
@@ -886,10 +1029,30 @@ if (uMatClass == 5) {
 
 // 4. BARREL VAULT & RIBS (uMatClass == 1): Roof-seam leak stains strictly at discrete leak ribs + peeling!
 if (uMatClass == 1) {
-  float lk = leakJointMask(wp.x);
-  float arcFlow = fbmWorld(vec3(wp.x * 1.05, wp.y * 0.32, wp.z * 0.40));
-  float seamDamp = sstep(2.4, 0.0, min(wp.z, 20.0 - wp.z)) * (0.45 + 0.55 * nMid);
-  float vaultStain = clamp((lk * (0.48 + 0.55 * arcFlow) + seamDamp * 0.92 + nMacro * 0.25) * uRuin, 0.0, 1.0);
+  // Runoff starts at the open bay's sill, follows the downslope
+  // direction, and dries before reaching the eaves. The north lip of
+  // each damaged bay still has glazing up to the first purlin.
+  float arcFlow=fbmWorld(vec3(wp.x*1.05,wp.y*.32,wp.z*.40));
+  float seamDamp=sstep(1.1,0.,min(wp.z,20.-wp.z))*(.45+.55*nMid);
+  float drop=wp.z>10. ? wp.z-${SPEC.skylight.zMax} : ${SPEC.skylight.zMin}-wp.z;
+  float runoff=0.;
+  if(uVariant>.5 && drop>-.25){
+    float downstream=max(drop,0.);
+    float track=wp.x+.14*(arcFlow-.5)+.025*downstream*(nMid-.5);
+    float spread=.12+.035*downstream;
+    ${SPEC.skylight.openBays.map(bay=>{
+      const x=SPEC.skylight.xMin+bay*SPEC.skylight.bayWidth;
+      return `runoff=max(runoff,exp(-min(abs(track-${x.toFixed(2)}),abs(track-${(x+SPEC.skylight.bayWidth).toFixed(2)}))/spread));`;
+    }).join('\n')}
+    runoff*=sstep(-.25,.05,drop)*exp(-downstream*.30)*(wp.z>10.?1.:.28);
+  }
+  float vaultStain=clamp((runoff*(.54+.72*arcFlow)+seamDamp*.58)*uRuin,0.,1.);
+  // The hall barrel ends at z=20. The annex has a separate flat roof.
+  // Moisture enters at the two open slot reveals, not the hall ribs.
+  if(wp.z>20.0 && wp.y<3.6) {
+    float edge=openingDistance(wp.xz);
+    vaultStain=uRuin*exp(-edge*5.0)*(.28+.56*arcFlow);
+  }
   causalMold = vaultStain * 0.86;
   causalPeel = sstep(0.40, 0.72, vaultStain * 0.85 + nFine * 0.38) * uRuin;
   diffuseColor.rgb *= mix(1.0, 0.94, seamDamp * 0.32 * (1.0 - uRuin));
@@ -920,12 +1083,12 @@ if (uMatClass == 2) {
   }
 
   // Vertical roof-leak paths descending strictly down from leaky vault ribs onto North, South, East & West walls + springing cornice!
-  float onSouth = sstep(17.8, 19.6, wp.z);
+  float onSouth = sstep(17.8, 19.6, wp.z) * sstep(20.28,20.0,wp.z);
   float onEast = sstep(34.5, 35.9, wp.x);
   float onWest = sstep(1.4, 0.08, wp.x);
   float corniceDamp = sstep(6.0, 7.10, wp.y) * (onNorth + onSouth + onEast + onWest) * (0.42 + 0.58 * nMid);
-  float westArchDamp = onWest * sstep(1.9, 0.0, abs(wp.y - (7.15 + 4.65 * (1.0 - pow((wp.z - 10.0) * 0.1, 2.0))))) * (0.45 + 0.55 * vStreak);
-  float galleryEdge = sstep(0.55, 0.0, abs(wp.y - 4.05)) * sstep(17.5, 19.2, wp.z) * (0.45 + 0.55 * nMid);
+  float westArchDamp = onWest * sstep(1.9, 0.0, abs(wp.y - (7.15 + 4.65 * (1.0 - pow(abs((wp.z - 10.0) * 0.1), 2.0))))) * (0.45 + 0.55 * vStreak);
+  float galleryEdge = sstep(0.55, 0.0, abs(wp.y - 4.05)) * onSouth * (0.45 + 0.55 * nMid);
   float ribLeak = leakJointMask(wp.x) * (onNorth + onSouth) * sstep(0.30, 7.15, wp.y);
   float leakV = (ribLeak * sstep(0.26, 0.68, vStreak) + corniceDamp * 0.65 + westArchDamp * 0.85 + galleryEdge * 0.55) * uRuin;
   // Capillary rising damp near deck floor (y = 0.30 .. 1.35m)
@@ -948,10 +1111,10 @@ if (uMatClass == 7) {
   float missingTile = sstep(0.76, 0.83, spallNoise) * uRuin;
   float mosLuma = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
   // Moderate 40-year aging & dust patina (keeps cosmic swimmer & gold stars readable!)
-  vec3 fadedMos = mix(diffuseColor.rgb, vec3(mosLuma * 0.78 + 0.05) * vec3(0.92, 0.93, 0.88), 0.42);
+  vec3 fadedMos = 0.86*(diffuseColor.rgb*0.56+(mosLuma*0.32+0.03)*vec3(0.92,0.92,0.88));
   vec3 mineralVeil = vec3(0.26, 0.27, 0.24) * (0.86 + 0.26 * nMid);
-  fadedMos = mix(fadedMos, mineralVeil, 0.16 + efflor * 0.30);
-  diffuseColor.rgb = mix(diffuseColor.rgb, fadedMos, uRuin * 0.88);
+  fadedMos = mix(fadedMos, mineralVeil, efflor * 0.17);
+  diffuseColor.rgb = mix(diffuseColor.rgb, fadedMos, uRuin);
   // Exposed raw mortar bed only at localized spall pockets
   diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.18, 0.19, 0.17) * (0.82 + 0.34 * nFine), missingTile * 0.88);
   causalMold = max(causalMold, (topSeep * 0.62 + sideDamp * 0.50) * uRuin);
@@ -984,10 +1147,135 @@ if (uMatClass == 8) {
 
 // 8. METALS (uMatClass == 6): Clean chrome/paint in 1986; heavy oxide rust & flaking in Ruin!
 if (uMatClass == 6) {
-  float rNoise = fbmWorld(wp * 2.2);
-  causalRust = clamp((0.06 * (1.0 - uRuin) + (0.48 + 0.52 * rNoise) * uRuin), 0.0, 1.0);
+  float ox = fbmWorld(wp*7.5)*0.56 + fbmWorld(wp*38.0)*0.32 + nMid*0.12;
+  float foot = sstep(0.32,0.03,abs(wp.y-0.30));
+  float sill = sstep(0.95,0.15,abs(wp.z))*sstep(0.26,0.03,abs(wp.y-mix(1.32,3.05,uVariant)));
+  float moisture = max(foot,sill);
+  float threshold = 0.94 - moisture*0.51*uRuin;
+  // The painted cast iron fins trap condensation where the two
+  // collector pipes meet the casting. Runoff follows the lower seam.
+  if(metalness<0.40 && wp.z<0.25){
+    float spacing=2.05/13.;
+    float horizontal=wp.x-4.5;
+    float bay=floor(horizontal/5.4+0.5);
+    float fin=floor((horizontal-bay*5.4)/spacing)+0.5;
+    float xOffset=horizontal-bay*5.4-fin*spacing;
+    float low=1.-step(0.70,wp.y);
+    float jointY=mix(0.92,0.48,low);
+    float drop=jointY-wp.y;
+    // Independent paint failure at each joint. Downward streaks start
+    // from the chipped shoulder of the fin and taper as the flow dries.
+    float pinhole=hash31(vec3(fin+9.,bay+13.,low+5.));
+    float weakness=sstep(0.32,0.89,pinhole+0.12*low);
+    float pits=vnoise3(wp*178.);
+    float channel=(hash31(vec3(fin,low+7.,bay+1.))-0.5)*0.044;
+    float seam=abs(xOffset-channel-0.005*(pits-0.5));
+    float footprint=length(vec2(seam,drop*0.85));
+    float jointWet=sstep(0.038,0.009,footprint+(pits-0.5)*0.022);
+    float lengthY=0.04+0.18*weakness;
+    float stain=sstep(0.013,0.003,seam)*sstep(-0.008,0.014,drop)*sstep(lengthY,0.015,drop);
+    moisture=max(moisture,weakness*max(jointWet,stain));
+    ox=mix(ox,pits,0.32);
+    threshold=0.85-moisture*0.46*uRuin;
+    float runoff=weakness*stain*uRuin*(0.12+0.48*pits);
+    diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.18,0.075,0.025),runoff);
+    diffuseColor.rgb*=0.80+0.30*pits;
+  }
+  // Condensation collects along folded enamel, louvres and hinge pins.
+  if(abs(metalness-.26)<.001 && wp.z>23.3 && wp.z<24.){
+    float x=mod(wp.x-14.6+.285,.57)-.285;
+    float vent=length(vec2(max(abs(x)-.165,0.),wp.y-clamp(2.02+.065*floor((wp.y-2.02)/.065+.5),2.02,2.15)));
+    float hinge=length(vec2(x-.25,wp.y-clamp(.56+.75*floor((wp.y-.56)/.75+.5),.56,2.06)));
+    float chip=max(sstep(.032,.006,vent),sstep(.08,.025,hinge));
+    moisture=max(moisture,max(chip,.57*sstep(.25,.275,abs(x))));
+    threshold=.91-moisture*.49*uRuin;
+    diffuseColor.rgb*=1.-.25*uRuin*chip;
+  }
+  // Brass and stainless fittings retain their base metal.
+  causalRust = (1.0-step(0.8,metalness))*moisture*uRuin*smoothstep(threshold-0.035,threshold+0.045,ox);
+  diffuseColor.rgb *= 0.88 + 0.22 * nFine;
 }
 
+// Abrasion along the exposed rim and around the two steel saddles.
+float ringWear=0.0;
+if(uMatClass==11 || uMatClass==12){
+  float dx=min(abs(wp.x-12.6),abs(wp.x-23.4));
+  float bearing=length(vec2(dx-0.085,wp.y-2.028));
+  float contact=sstep(0.05,0.012,bearing);
+  float roughSkin=0.55*vnoise3(wp*165.)+0.45*fbmWorld(wp*41.);
+  float edge=sstep(0.345,0.375,length(vec2(dx,wp.y-1.82)));
+  float exposure=clamp(0.52+0.35*wn.y+0.13*wn.z,0.,1.);
+  ringWear=sstep(0.80-0.16*uRuin,0.88-0.16*uRuin,roughSkin+0.23*contact+0.065*edge);
+  diffuseColor.rgb*=0.85+0.28*roughSkin;
+  if(uMatClass==11){
+    diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.49,0.117,0.053),exposure*uRuin*0.48);
+    diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.56,0.37,0.20),ringWear*(0.08+0.48*uRuin));
+  }else{
+    diffuseColor.rgb*=1.-uRuin*(0.10+0.39*ringWear);
+  }
+}
+// Residual scale forms around drilled outlets and compressed gaskets.
+// Once supply stops, the last film evaporates and the deposit stays.
+float scaleCrust=0.;
+float enamelChip=0.;
+float machined=0.;
+vec3 fittingNormal=vec3(0.);
+bool plumbing=(uMatClass==6 || uMatClass==10) && wp.z>27.63 && wp.z<28.21 &&
+              wp.x>12.0 && wp.x<14.39;
+if(plumbing){
+  float pitchX=${(risers[1]-risers[0]).toFixed(3)};
+  float dx=wp.x-${risers[0]};
+  dx-=pitchX*floor(dx/pitchX+.5);
+  vec2 cap=vec2(dx,wp.z-${faceZ});
+  float r=length(cap);
+  float grain=vnoise3(wp*802.);
+  float pits=.46*vnoise3(wp*144.)+.34*vnoise3(wp*422.)+.20*grain;
+  float seam=0.;
+  if(abs(wp.y-${faceY})<.006 && r<.116){
+    // The nearest polar cell has the same stagger as jets() in shower.js.
+    float ring=clamp(floor(r/.018+.5),1.,5.);
+    float sector=6.2831853/(6.*ring);
+    float angle=atan(cap.y,cap.x+.0000001);
+    float a=(floor(angle/sector+.5-.5*mod(ring,2.))+.5*mod(ring,2.))*sector;
+    vec2 port=.018*ring*vec2(cos(a),sin(a));
+    float edge=length(cap-port);
+    float source=hash31(floor(vec3(port*2400.,(wp.x-dx)*3.)));
+    float halo=sstep(.0023+.0018*source,.0017,edge);
+    float lip=min(abs(r-.098),abs(r-.106));
+    seam=max(halo,.55*sstep(.002,.0006,lip));
+    seam=max(seam,.5*sstep(.002,.0005,abs(r-.012)));
+    // Brushed finishing marks follow the turning radius of the sheet.
+    float micro=sin(r*4100.+pits*2.)*(1.-smoothstep(.0005,.002,fwidth(r)));
+    machined=.035*micro+.11*(grain-.5);
+    fittingNormal=vec3(cap.x,0.,cap.y)/max(r,.001)*(.018*micro);
+  }
+  if(wp.z>27.96 && wp.y<2.7){
+    float joint=min(abs(wp.y-1.35),min(abs(wp.y-.63),abs(wp.y-2.24)));
+    seam=max(seam,.68*sstep(.044,.009,joint));
+    machined=.06*(pits-.5);
+  }
+  float dried=.35+.65*smoothstep(.0,.14,uRuin);
+  scaleCrust=seam*dried*smoothstep(.39,.64,pits+seam*.135);
+  if(uMatClass==10){
+    float radius=length(vec2(dx,wp.y-1.35));
+    float grip=sstep(.066,.086,radius);
+    float hub=sstep(.039,.024,radius);
+    float wear=max(grip,hub);
+    enamelChip=wear*smoothstep(.77-.21*uRuin,.85-.19*uRuin,pits+.06*wear);
+    // Only cast iron exposed by broken paint can oxidise.
+    causalRust=enamelChip*uRuin*smoothstep(.31,.62,pits);
+    diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.16,.16,.14),enamelChip);
+    diffuseColor.rgb*=1.+.12*(pits-.5);
+  }
+  diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.60,.56,.44)*(.68+.5*pits),scaleCrust);
+  fittingNormal+=vec3(grain-.5,pits-.5,vnoise3(wp*605.)-.5)*(.026+.46*scaleCrust+.30*enamelChip);
+}
+if (uMatClass == 10 && !plumbing) {
+  float scuffs = fbmWorld(wp*42.0);
+  float chalk = sstep(0.75-0.17*uRuin,0.82-0.13*uRuin,scuffs);
+  diffuseColor.rgb *= 0.76 + 0.38 * nFine;
+  diffuseColor.rgb = mix(diffuseColor.rgb,vec3(0.49,0.31,0.17),chalk*uRuin);
+}
 // HORIZONTAL DUST RULE (LOGIC-CHECK.md #17): Horizontal upward faces collect dust in Ruin; vertical faces stay cleaner!
 float horizDust = sstep(0.45, 0.88, wn.y) * (0.35 + 0.65 * nMacro) * uRuin * (1.0 - causalWet);
 causalDust = max(causalDust, horizDust * 0.78);
@@ -1044,13 +1332,13 @@ if (uHasVolPrimary > 0.5 && uRuin > 0.02) {
     }
   }
   // C. STACKABLE 3D FALLEN BIRCH LEAVES, TWIGS & SPALLED RUBBLE CARPET (Deck & Drained Pool Floor!)
-  if (uHasVolDebris > 0.5 && (uMatClass == 3 || uMatClass == 4) && causalDebris > 0.05 && wn.y > 0.65) {
+  if (uHasVolDebris > 0.5 && uMatClass == 3 && causalLeafDrift > 0.05 && wn.y > 0.65) {
     vec3 dAlb, dNrm, dRma;
-    sampleVolDeTiled(uDebrisAlb, uDebrisNrm, uDebrisRma, wp.xz, 0.82, nMid, 1.0, dAlb, dNrm, dRma);
+    sampleVolDeTiled(uDebrisAlb, uDebrisAlb, uDebrisRma, wp.xz, 0.82, nMid, 1.0, dAlb, dNrm, dRma);
     // Continuous density threshold on baked volumetric stack height (dRma.b):
     //   Low causalDebris -> isolated scattered birch leaves & angular plaster chunks over visible tiles!
     //   High causalDebris (window sills, wall bases, pool coves) -> rich overlapping leaf + rubble drifts!
-    float thresh = mix(0.86, 0.24, causalDebris);
+    float thresh = mix(0.94, 0.54, causalDebris);
     float dCov = sstep(thresh, thresh + 0.14, dRma.b) * sstep(0.04, 0.18, causalDebris);
     if (dCov > 0.01) {
       diffuseColor.rgb = mix(diffuseColor.rgb, dAlb * vec3(0.78, 0.76, 0.70), dCov * 0.88);
@@ -1058,7 +1346,9 @@ if (uHasVolPrimary > 0.5 && uRuin > 0.02) {
       volMicroAO = min(volMicroAO, mix(1.0, dRma.g, clamp(dCov * 1.15 + causalDebris * 0.35, 0.0, 0.95)));
       volRoughTarget = mix(volRoughTarget, dRma.r, dCov);
       volRoughW = max(volRoughW, dCov * 0.95);
-      vec3 wDebN = volTangentToWorld(vec3(dNrm.xy * 1.45, dNrm.z), wn, dummyP);
+      vec3 sx=cross(dFdy(wp),wn),sy=cross(wn,dFdx(wp));
+      float det=dot(dFdx(wp),sx);
+      vec3 wDebN=normalize(wn-.004*sign(det)*(dFdx(dRma.b)*sx+dFdy(dRma.b)*sy)/max(abs(det),1e-9));
       volWorldNorm = normalize(mix(volWorldNorm, wDebN, dCov * 0.92));
       volNormW = max(volNormW, dCov * 0.92);
     }
@@ -1068,17 +1358,49 @@ if (uHasVolPrimary > 0.5 && uRuin > 0.02) {
 // APPLY PHYSICAL ALBEDO MODULATION (strictly gloss-free diffuse!)
 diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.24, 0.26, 0.24) * (0.78 + 0.44 * nFine), causalPeel * 0.38);
 diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.07, 0.10, 0.06), causalMold * 0.56);
-diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.36, 0.13, 0.045), causalRust * 0.86);
+vec3 oxide = mix(vec3(0.048,0.024,0.015),vec3(0.40,0.114,0.026),sstep(0.35,0.72,nFine));
+diffuseColor.rgb = mix(diffuseColor.rgb, oxide, causalRust);
+if (uMatClass == 2 && uIsGlazedTile < 0.5) {
+  float chips = fbmWorld(wp*9.0)*0.46 + nFine*0.36 + nMid*0.18;
+  float failure = uRuin;
+  if(washRoom(wp)){
+    // The wash wall retains salt and mineral damage from its years in
+    // service. No active water supply is required after abandonment.
+    float rear=sstep(28.10,28.19,wp.z)*sstep(.65,.96,-wn.z);
+    float sill=sstep(1.2,1.13,wp.y)*sstep(14.4,14.54,wp.x)*sstep(16.8,16.66,wp.x);
+    float riser=clamp(floor((wp.x-12.15)/1.05+.5),0.,2.);
+    float dx=wp.x-(12.15+1.05*riser);
+    float spread=.045+.09*max(1.35-wp.y,0.);
+    float trail=exp(-abs(dx+.03*(nFine-.5))/spread)*sstep(1.43,1.32,wp.y);
+    float splash=sstep(2.65,.8,wp.y)*exp(-dx*dx*6.);
+    float damage=max(causalMold,rear*max(sill*.62,.48*splash+trail));
+    failure*=.58+.52*min(1.,damage);
+    float scale=rear*trail*sstep(.30,.74,nFine);
+    diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.65,.63,.53),scale*(.07+.28*uRuin));
+  }
+  float exposed = sstep(1.02-0.44*failure,1.08-0.44*failure,chips);
+  diffuseColor.rgb *= (0.83 + 0.30*nFine) * (1.0 - exposed * 0.53);
+  causalPeel = max(causalPeel,exposed);
+}
 diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.42, 0.41, 0.36), causalDust * 0.38);
+// Match the aged ceramic substrate in the CUDA integrator. Keep
+// surface deposits separate from the changes in the fired glaze.
+if (uMatClass == 3) {
+  float grime=drFbm(wp.xz*0.38+vec2(2.1,5.3));
+  diffuseColor.rgb*=mix(1.0,0.76+0.18*grime,uRuin);
+}
 // Wet tiles darken subtly in 1986 (glazed porcelain retains luminous value!) & deeper on porous Ruin grime
-diffuseColor.rgb *= mix(1.0, mix(0.80, 0.56, uRuin), clamp(causalWet, 0.0, 1.0));
+diffuseColor.rgb *= mix(1.0, mix(0.80, 0.56, uRuin), clamp(causalWet-rainCover, 0.0, 1.0));
 `)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+${matClass===4||matClass===5?'roughnessFactor *= diffuseColor.a; diffuseColor.a=1.0;':''}
 // PHYSICALLY VARIED ROUGHNESS IN SHADER (Never painted into albedo textures!)
 // On glazed ceramic tiles (uIsGlazedTile > 0.5), preserve crisp roughnessMap separation between low-roughness
 // glazed tile faces (0.09..0.28) and high-roughness recessed mortar grout (>0.85)!
 float rVar = (nMid - 0.5) * (uIsGlazedTile > 0.5 ? 0.06 : 0.16) + (nFine - 0.5) * 0.05;
-float isGroutR = uIsGlazedTile * sstep(0.68, 0.86, roughnessFactor);
+roughnessFactor=mix(roughnessFactor,0.85,ringWear);
+roughnessFactor=mix(roughnessFactor,.94,max(jointMask,groutDamage));
+float isGroutR = max(jointMask,uIsGlazedTile * sstep(0.68, 0.86, roughnessFactor));
 roughnessFactor = clamp(roughnessFactor + rVar * (1.0 - isGroutR), 0.06, 0.98);
 // Blend CUDA volumetric-baked roughness (matte curled plaster/dust, waxy birch leaves, sharp glass chips!)
 roughnessFactor = mix(roughnessFactor, volRoughTarget, volRoughW);
@@ -1086,8 +1408,40 @@ roughnessFactor = mix(roughnessFactor, volRoughTarget, volRoughW);
 roughnessFactor = mix(roughnessFactor, 0.94, clamp(causalDust * 0.72 + causalMold * 0.58 + causalRust * 0.78 + causalPeel * 0.52, 0.0, 1.0));
 roughnessFactor = mix(roughnessFactor, mix(0.055, 0.24, isGroutR), clamp(causalWet, 0.0, 1.0));
 roughnessFactor = mix(roughnessFactor, mix(0.94,0.66,causalWet), ceramicLoss);
+// Fine abrasion on the glazed side walls broadens reflected slots.
+if(uMatClass == 2 && uIsGlazedTile>0.5 && washRoom(wp))
+  roughnessFactor=max(roughnessFactor,0.16+0.12*uRuin*nFine);
+if(uMatClass == 3) {
+  // Fired shower tiles retain a broad dry glaze between scuffed paths.
+  // Keep the outdoor deck, mineral deposits and grout matte.
+  float wear=washRoom(wp) ? mix(.36,.68,clamp(causalDust+causalMold,0.,1.)) : .68;
+  roughnessFactor=max(roughnessFactor,wear*uRuin);
+}
+`)
+      .replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
+if (uMatClass == 6) {
+  metalnessFactor *= (1.0 - causalRust)*(1.-scaleCrust);
+  roughnessFactor = mix(clamp(roughness + 0.12*(nFine-0.5),0.09,0.48),0.89,causalRust);
+  roughnessFactor=mix(roughnessFactor+machined,.87,scaleCrust);
+}
+if(uMatClass==10 && plumbing){
+  roughnessFactor=mix(.32,.85,enamelChip);
+  metalnessFactor=enamelChip*(1.-causalRust)*.8;
+}
 `)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+if(plumbing) normal=normalize(normal+mat3(viewMatrix)*(fittingNormal-wn*dot(wn,fittingNormal)));
+normal=normalize(normal+mat3(viewMatrix)*(jointSlope-wn*dot(wn,jointSlope))*(1.-ceramicLoss));
+if(uMatClass==11 || uMatClass==12){
+  vec3 grain=vec3(vnoise3(wp*330.),vnoise3(wp*330.+8.),vnoise3(wp*330.+17.))-0.5;
+  normal=normalize(normal+mat3(viewMatrix)*grain*(0.035+0.14*ringWear));
+}
+// Corrosion pits break up the specular lobe only on the oxide layer.
+if (uMatClass == 6 && causalRust>0.02) {
+  vec3 p=wp*190.0;
+  vec3 pits=vec3(vnoise3(p),vnoise3(p+13.1),vnoise3(p+27.3))-0.5;
+  normal=normalize(normal+(mat3(viewMatrix)*pits)*causalRust*0.46);
+}
 // Exposed mortar loses the manufactured ceramic bevel/tilt normal.
 normal = normalize(mix(normal, normalize((viewMatrix * vec4(wn,0.0)).xyz), ceramicLoss * 0.88));
 // Perturb view-space shading normal with de-tiled RTX 5090 CUDA volumetric 3D relief normal (curled paint, rubble, leaves!)
@@ -1103,56 +1457,39 @@ if (volNormW > 0.01) {
 vec3 gWp = vWorldPos;
 vec3 gWn = normalize(vWorldNorm);
 
-if (uHasBakedGI > 0.5 && uHasUV2Mat > 0.5) {
+if (uHasBakedGI > 0.5 && uHasUV2Mat > 0.5 && dot(vBakedUv2,vBakedUv2)>1e-9) {
+  // Use the BRDF diffuse term so conductor reflections do not also receive Lambertian fill.
   // TRUE RTX 5090 CUDA PATH-TRACED SEPARATED LIGHTMAPS!
   vec3 sky1986 = decodeBakedIrr(uInUseSkyMap, vBakedUv2, uGIScales.x);
   vec3 bnc1986 = decodeBakedIrr(uInUseBounceMap, vBakedUv2, uGIScales.y);
   vec3 skyRuin = decodeBakedIrr(uRuinSkyMap, vBakedUv2, uGIScales.z);
   vec3 bncRuin = decodeBakedIrr(uRuinBounceMap, vBakedUv2, uGIScales.w);
-  // Balanced physical sky + multi-bounce fill: crisp photographic daylight in 1986 (no deck washout); moody readable-black Ruin!
-  // Zero artificial green bias on baked GI (INTERVENE.md #36 & #37: direct sun is warm white, green is subtle canopy bounce only!)
-  vec3 bakedSky = mix(sky1986 * vec3(0.96, 0.92, 0.90), skyRuin * vec3(1.16, 1.10, 1.04), uRuin);
-  vec3 bakedBounce = mix(bnc1986 * vec3(1.12, 1.08, 1.04), bncRuin * vec3(1.36, 1.30, 1.22), uRuin);
-
-  // Subtle physical birch-canopy bounce strictly near the 6 North porthole reveals (never washes the room green!)
-  vec3 canopyBounce = vec3(0.0);
-  if (gWp.z < 4.8) {
-    float zFade = sstep(4.8, 0.0, gWp.z);
-    for (int ci = 0; ci < 6; ci++) {
-      vec3 pC = vec3(4.5 + float(ci) * 5.4, 4.49, -0.35);
-      vec3 toPort = pC - gWp;
-      float d2 = dot(toPort, toPort) + 2.4;
-      vec3 dirP = normalize(toPort);
-      float wrapN = clamp(dot(gWn, dirP) * 0.62 + 0.38, 0.0, 1.0);
-      canopyBounce += vec3(0.18, 0.26, 0.14) * (wrapN / d2);
-    }
-    bakedBounce += canopyBounce * mix(0.22, 0.28, uRuin) * zFade;
-  }
-
-  // INTERVENE.md #44: Physical multi-bounce probe fill under South gallery balcony & between pilasters!
-  // Light bouncing upward from deck/pool & horizontally from bright hall reaches deep under-balcony recesses
-  // (gated by uBounceOn so G-key toggle still cleanly isolates multi-bounce GI!).
-  float underBalcMask = sstep(17.2, 18.7, gWp.z) * sstep(4.35, 3.70, gWp.y) * sstep(20.6, 19.8, gWp.z);
-  if (underBalcMask > 0.01) {
-    float hallOpen = clamp(-gWn.z * 0.55 - gWn.y * 0.35 + 0.55, 0.25, 1.0);
-    vec3 balcFill = mix(vec3(0.66, 0.76, 0.78), vec3(0.48, 0.52, 0.50), uRuin) * (underBalcMask * hallOpen);
-    bakedBounce += balcFill;
-    bakedSky += mix(vec3(0.16, 0.20, 0.22), vec3(0.11, 0.13, 0.13), uRuin) * (underBalcMask * hallOpen);
-  }
+  // The atlas includes canopy and balcony transport. Preserve its spatial
+  // contrast and keep all secondary illumination on the bounce switch.
+  vec3 bakedSky = mix(sky1986, skyRuin, uRuin);
+  vec3 bakedBounce = mix(bnc1986, bncRuin, uRuin);
   vec3 totalBakedIrr = bakedSky + bakedBounce * uBounceOn;
 
-  // Grounded physical crevice AO at North column-wall junctions (soft smooth floor gradient, INTERVENE #38 & #41!)
-  float colDistX = abs(fract((gWp.x - 1.8) / 5.4 + 0.5) - 0.5) * 5.4;
-  float nJunctionAO = 1.0 - 0.40 * sstep(0.22, 0.0, abs(colDistX - 0.24)) * sstep(0.55, 0.0, gWp.z) * sstep(7.35, 0.25, gWp.y);
-  float wallCornerAO = 1.0 - 0.26 * sstep(0.36, 0.0, gWp.z) * sstep(0.48, 0.0, abs(colDistX - 0.24)) * sstep(7.35, 0.25, gWp.y);
-  float floorWallAO = 1.0 - 0.10 * sstep(0.24, 0.0, abs(gWp.y - 0.30)) * (sstep(0.45, 0.0, gWp.z) + sstep(19.55, 20.0, gWp.z));
-  totalBakedIrr *= min(nJunctionAO, wallCornerAO) * floorWallAO;
-
-  reflectedLight.indirectDiffuse = totalBakedIrr * diffuseColor.rgb * RECIPROCAL_PI * volMicroAO;
+  // The atlas already contains indirect occlusion at structural
+  // junctions. Leave sub-texel contacts to the depth pass.
+  reflectedLight.indirectDiffuse = totalBakedIrr * material.diffuseColor * RECIPROCAL_PI * volMicroAO;
   reflectedLight.directDiffuse *= mix(1.0, volMicroAO, 0.72);
   float irrLum = dot(totalBakedIrr, vec3(0.2126, 0.7152, 0.0722));
-  float specFloor = mix(0.03, 0.34, uIsGlazedTile * (1.0 - uRuin * 0.30));
-  reflectedLight.indirectSpecular *= clamp(irrLum * mix(0.45, 1.25, uIsGlazedTile) + specFloor, 0.02, 2.85) * nJunctionAO * volMicroAO;
+  // The hall probe sees the north windows. Behind the south wall, use
+  // local sky irradiance to estimate the visible fraction of the probe.
+  float annex = smoothstep(19.85,20.14,gWp.z);
+  float skyAccess = clamp(dot(bakedSky,vec3(0.2126,0.7152,0.0722)),0.0,1.0);
+  // Only intact glaze can preserve a strong environment response.
+  float intactGlaze = uIsGlazedTile * (1.0 - uRuin * 0.30);
+  if(uMatClass==3){
+    intactGlaze *= 1.0-uRuin*smoothstep(0.48,0.80,roughnessFactor);
+    intactGlaze *= mix(0.25,1.0,uRuin);
+  }
+  // The tiled mural reflects the opposite end of the hall. Avoid
+  // treating its entire surface as a window-facing specular highlight.
+  if(uMatClass==7) intactGlaze *= 0.12;
+  float specFloor = mix(0.03, 0.34, intactGlaze);
+  reflectedLight.indirectSpecular *= clamp(irrLum * mix(0.45, 1.25, intactGlaze) + specFloor, 0.02, 2.85) * volMicroAO * mix(1.0,mix(skyAccess,1.0,(gWp.x>11.35 && gWp.x<17.25) ? intactGlaze : 0.0),annex);
 } else {
   // Spatially grounded indirect irradiance for small non-UV2 details & deep 8.2m South corridors (z > 20.0)
   float zNorm = clamp(gWp.z / 20.0, 0.0, 1.0);
@@ -1163,21 +1500,40 @@ if (uHasBakedGI > 0.5 && uHasUV2Mat > 0.5) {
     float dzC = gWp.z - 20.0;
     // Deep architectural shadowing in mid-corridor (z=21..25) transitioning to soft daylight spill from far window (z=28.2)!
     corrDepthAtten = mix(0.26, 0.85, exp(-dzC * mix(0.45, 0.56, uRuin)));
-    corrFarLight = exp(-max(0.0, 8.2 - dzC) * 0.58) * mix(0.95, 0.62, uRuin);
+    float sideBay = min(abs(gWp.x-4.5),abs(gWp.x-26.1));
+    float rearWindow = min(sideBay,abs(gWp.x-15.6));
+    corrFarLight = sstep(1.6,0.85,rearWindow)*exp(-max(0.0, 8.2 - dzC) * 0.58) * mix(0.95, 0.62, uRuin);
     // Warm ceiling bulkhead pools at dz=2.45, 4.15, 5.85 in 1986 (off in Ruin) for unmistakable perspective rhythm!
-    float l1 = exp(-pow((dzC - 2.45) * 1.15, 2.0));
-    float l2 = exp(-pow((dzC - 4.15) * 1.15, 2.0));
-    float l3 = exp(-pow((dzC - 5.85) * 1.15, 2.0));
-    corrLampGlow = (l1 + l2 + l3) * (1.0 - uRuin) * 0.58;
+    float l1 = exp(-pow(abs((dzC - 2.45) * 1.15), 2.0));
+    float l2 = exp(-pow(abs((dzC - 4.15) * 1.15), 2.0));
+    float l3 = exp(-pow(abs((dzC - 5.85) * 1.15), 2.0));
+    corrLampGlow = sstep(1.55,1.42,sideBay)*(l1 + l2 + l3) * (1.0 - uRuin) * 0.58;
   }
   float winFalloff = mix(1.0, 0.48, pow(zNorm, 0.85)) * corrDepthAtten + corrFarLight + corrLampGlow;
   float northGreen = sstep(6.0, 0.0, gWp.z);
   float skyBase1986 = 1.95 * winFalloff * (0.65 + 0.35 * max(0.0, gWn.y * 0.5 + 0.5));
-  float skyBaseRuin = (0.94 * pow(winFalloff, 1.0) + 0.62 * uVariant * max(0.22, gWn.y * 0.6 + 0.4)) * (0.60 + 0.40 * max(0.0, -gWn.z));
+  float skyBaseRuin = (0.94 * pow(winFalloff, 1.0) + 0.62 * uVariant * corrDepthAtten * max(0.22, gWn.y * 0.6 + 0.4)) * (0.60 + 0.40 * max(0.0, -gWn.z));
   vec3 skyCol1986 = mix(vec3(0.84, 0.90, 0.96), vec3(0.76, 0.88, 0.76), northGreen * 0.18);
   if (gWp.z > 20.0) skyCol1986 = mix(skyCol1986, vec3(1.05, 0.92, 0.74), clamp(corrLampGlow * 1.35, 0.0, 0.78));
   vec3 skyColRuin = mix(vec3(0.58, 0.64, 0.68), vec3(0.50, 0.62, 0.50), northGreen * 0.22);
   vec3 fbSky = mix(skyCol1986 * skyBase1986, skyColRuin * skyBaseRuin, uRuin);
+
+  // On the inner returns the hall is behind the receiving hemisphere.
+  // Estimate the front slot's projected solid angle by four area samples.
+  // The partition at z=24 hides the rear skylight from this wall.
+  if(gWp.z>20. && gWp.z<20.16 && gWn.z>0.){
+    const vec4 slot=vec4(${slotBounds('front')});
+    float projected=0.;
+    if(gWp.x>11.35 && gWp.x<17.25){
+      for(int j=0;j<4;j++){
+        vec2 sampleXZ=slot.xy+slot.zw*(vec2(float(j%2),float(j/2))-.5);
+        vec3 ray=vec3(sampleXZ.x,3.30,sampleXZ.y)-gWp;
+        float d2=max(.01,dot(ray,ray));
+        projected+=slot.z*slot.w*max(0.,dot(gWn,ray))*max(0.,ray.y)/(d2*d2);
+      }
+    }
+    fbSky*=mix(1.,clamp(projected*RECIPROCAL_PI*5.,0.,1.),gWn.z);
+  }
 
   float abovePool = sstep(5.0, 8.0, gWp.x) * sstep(31.5, 28.5, gWp.x) * sstep(1.5, 5.5, gWp.z) * sstep(19.0, 14.5, gWp.z);
   vec3 bnc1986 = (vec3(0.30, 0.76, 0.80) * (0.50 + 0.70 * abovePool) * max(0.0, -gWn.y * 0.7 + 0.3)
@@ -1186,9 +1542,42 @@ if (uHasBakedGI > 0.5 && uHasUV2Mat > 0.5) {
   vec3 fbBounce = mix(bnc1986, bncRuin, uRuin);
 
   vec3 totalIrr = fbSky + fbBounce * uBounceOn;
-  reflectedLight.indirectDiffuse = totalIrr * diffuseColor.rgb * RECIPROCAL_PI;
+  // Thin objects on a slab share its diffuse incident hemisphere.
+  // Blend back to the volume estimate as a curled edge turns upright.
+  if((uMatClass==14 || uMatClass==15) && uHasBakedGI>0.5 && gWp.y>=0.299 && gWp.y<0.4 &&
+     gWp.z>=0. && gWp.z<=20. && gWp.x>=0. && gWp.x<=36.) {
+    vec2 uv=vec2(0.);
+    vec4 chart=vec4(0.);
+    if(gWp.x<5.5){ chart=uDeckCharts[0];uv=gWp.xz/vec2(5.5,20.); }
+    else if(gWp.x>30.5){ chart=uDeckCharts[1];uv=(gWp.xz-vec2(30.5,0.))/vec2(5.5,20.); }
+    else if(gWp.z<3.75){ chart=uDeckCharts[2];uv=(gWp.xz-vec2(5.5,0.))/vec2(25.,3.75); }
+    else if(gWp.z>16.25){ chart=uDeckCharts[3];uv=(gWp.xz-vec2(5.5,16.25))/vec2(25.,3.75); }
+    if(chart.z>0.){
+      vec2 at=chart.xy+clamp(chart.zw*uv,vec2(0.5/1024.),chart.zw-0.5/1024.);
+      vec3 localSky=decodeBakedIrr(uRuinSkyMap,at,uGIScales.z);
+      vec3 localBounce=decodeBakedIrr(uRuinBounceMap,at,uGIScales.w);
+      float coupling=abs(gWn.y)*(1.-smoothstep(0.31,0.39,gWp.y))*uRuin;
+      totalIrr=mix(totalIrr,localSky+uBounceOn*localBounce,coupling);
+    }
+  }
+  reflectedLight.indirectDiffuse = totalIrr * material.diffuseColor * RECIPROCAL_PI;
   float irrLum = dot(totalIrr, vec3(0.2126, 0.7152, 0.0722));
-  reflectedLight.indirectSpecular *= clamp(irrLum * mix(0.42, 0.95, uIsGlazedTile) + 0.04, 0.02, 2.25);
+  // A local capture already contains the visibility of its own room.
+  // Use the diffuse visibility estimate only as the surface leaves it.
+  vec3 probeEye = gWp.z>20.05 ? vec3(${SPEC.metalProbes.annex}) : vec3(${SPEC.metalProbes.hall});
+  if(gWp.z>20.05 && gWp.z<24. && gWp.x>11.35 && gWp.x<17.25) probeEye=vec3(${SPEC.metalProbes.changing});
+  float locality = 1.0-smoothstep(0.75,4.0,distance(gWp,probeEye));
+  // The box-projected annex probe already includes the walls, roof and
+  // rear opening. A second diffuse visibility factor crushes grazing steel.
+  float probeWeight=locality*(1.0-roughnessFactor)*sqrt(metalnessFactor);
+  if(uMatClass==6 && gWp.x<.24 && length(gWp.yz-vec2(5.55,10.))<.57)
+    probeWeight=1.;
+  if(washRoom(gWp) && uMatClass==6)
+    probeWeight=mix(probeWeight,1.,smoothstep(.72,.85,metalnessFactor));
+  if(washRoom(gWp) && uMatClass==10) probeWeight=1.;
+  reflectedLight.indirectSpecular *= (uMatClass == 6 || (washRoom(gWp) && uMatClass==10))
+      ? mix(clamp(irrLum*0.85,0.22,1.4),1.0,probeWeight)
+      : clamp(irrLum * mix(0.42, 0.95, uIsGlazedTile) + 0.04, 0.02, 2.25);
 }
 
 // =====================================================================
@@ -1196,7 +1585,7 @@ if (uHasBakedGI > 0.5 && uHasUV2Mat > 0.5) {
 // Strictly driven by shader roughnessFactor & perturbed tile normal (zero baked gloss!)
 // Fixed double-attenuation so glazed wall/pilaster/pool/deck tiles catch crisp warm daylight streaks!
 // =====================================================================
-if (uIsGlazedTile > 0.5 && roughnessFactor < 0.78) {
+if (gWp.z < 20.0 && uIsGlazedTile > 0.5 && roughnessFactor < 0.78) {
   vec3 wTileN = normalize(vec3(
     dot(viewMatrix[0].xyz, normal),
     dot(viewMatrix[1].xyz, normal),
@@ -1254,49 +1643,46 @@ if (uIsGlazedTile > 0.5 && roughnessFactor < 0.78) {
       }
     }
   }
-  // Subtle warm Sputnik ceiling reflections on glazed tiles in 1986 ONLY
-  if (uRuin < 0.5) {
-    vec3 lampCol = vec3(1.0, 0.86, 0.64) * (1.0 - uRuin * 2.0) * 1.45;
-    for (int i = 0; i < 6; i++) {
-      vec3 lPos = vec3(4.5 + float(i) * 5.4, 7.25, gWp.z > 10.0 ? 13.5 : 6.5);
-      vec3 toL = lPos - gWp;
-      float dL = length(toL);
-      vec3 Ll = toL / max(0.3, dL);
-      float ndlL = max(dot(wTileN, Ll), 0.0);
-      if (ndlL > 0.01) {
-        float aL = clamp(alphaR + 0.35 / (2.0 * dL), 0.05, 0.95);
-        float aL2 = aL * aL;
-        vec3 Hl = normalize(Ll + Vw);
-        float ndhL = max(dot(wTileN, Hl), 0.0);
-        float denL = ndhL * ndhL * (aL2 - 1.0) + 1.0;
-        float Dl = aL2 / (3.14159265 * denL * denL + 1e-4);
-        streakAcc += lampCol * (min(Dl, 20.0) * F_glaze * ndlL * (0.42 / (dL * dL + 1.5)));
-      }
-    }
-  }
   float subFade = (uMatClass == 4 || uMatClass == 5) && gWp.y < 0.0 ? mix(0.22, 1.0, uRuin) : 1.0;
   // Tiny mosaic tesserae (uMatClass == 7) & East/West end walls (+/-X) scatter subtly without mirror glare blowout!
   float mosaicAtten = (uMatClass == 7) ? 0.10 : mix(1.0, 0.36, sstep(0.35, 0.85, abs(gWn.x)));
-  reflectedLight.indirectSpecular += streakAcc * glazeMask * subFade * mosaicAtten;
+  reflectedLight.indirectSpecular += streakAcc * glazeMask * subFade * mosaicAtten * mix(0.42, 0.24, uRuin);
 }
 
 // =====================================================================
+// With the air-water interface rendered separately, the remaining
+// ceramic-water reflection has only the index contrast of those media.
+if(rainCover>0.0) {
+  vec3 through=mix(vec3(1.),vec3(0.62,0.68,0.67),rainCover);
+  reflectedLight.indirectDiffuse*=through;
+  reflectedLight.directDiffuse*=through;
+  float ratio=(1.5-1.333)/(1.5+1.333);
+  vec3 glazed=through*mix(1.,ratio*ratio/0.04,rainCover);
+  reflectedLight.indirectSpecular*=glazed;
+  reflectedLight.directSpecular*=glazed;
+}
+
 // PHYSICALLY-TRACED 1986 SNELL REFRACTION (n=1.333) & WAVE-LOCKED CAUSTICS
 // =====================================================================
-float inUseWeight = (1.0 - uRuin);
+float surfaceY = -4.50 * smoothstep(0.15,0.90,uRuin);
+float inUseWeight = 1.0 - smoothstep(0.14,0.82,uRuin);
 if (inUseWeight > 0.01) {
-  vec3 sunTo = normalize(uSunToInUse);
+  vec3 sunTo = normalize(mix(uSunToInUse,uSunToRuin,uRuin));
 
   // A. TRUE SNELL-REFRACTED UNDERWATER SUNLIGHT & WAVE-FOCUSED CAUSTICS (Pool Floor & Submerged Walls, y < 0.01)
   //    Suppresses un-refracted straight-through (n=1.0) DirectionalLight underwater in 1986 and replaces it with
   //    exact Snell refraction (n=1.333) bent & broken by the SAME physical poolWaveNormalAndCaustic field as water.js!
-  if ((uMatClass == 4 || uMatClass == 5) && gWp.y < 0.01) {
+  if ((uMatClass == 4 || uMatClass == 5) && gWp.y < surfaceY+0.01) {
     // Eliminate straight-through un-refracted n=1.0 projection underwater in 1986!
+    // The probe models air against glazed ceramic (n=1.5). Below
+    // water the refractive-index contrast is much smaller.
+    const float submergedF0 = (1.5-1.333)/(1.5+1.333);
+    reflectedLight.indirectSpecular *= mix(1.0,submergedF0*submergedF0/0.04,inUseWeight);
     reflectedLight.directDiffuse *= uRuin;
     reflectedLight.directSpecular *= uRuin;
 
     vec3 refr0 = refract(sunTo, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
-    float depth = max(0.0, -gWp.y);
+    float depth = max(0.0, surfaceY-gWp.y);
     vec3 pW0 = gWp - refr0 * (depth / max(0.15, -refr0.y));
 
     // Sample EXACT shared water surface normal & wave-curvature caustic focus at entry point!
@@ -1310,65 +1696,77 @@ if (inUseWeight > 0.01) {
     float inPool = sstep(5.40, 5.65, pW.x) * sstep(30.60, 30.35, pW.x)
                  * sstep(3.65, 3.90, pW.z) * sstep(16.35, 16.10, pW.z);
 
-    // Porthole & mullion shadow evaluated at WAVE-DISPLACED Snell entry point pW -> sun patch is displaced,
-    // compressed by n=1.333, dappled by exterior birch canopy, and broken into crisp cellular caustic filaments!
-    float portVis = portholeRayMask(pW, sunTo);
-    float canopyDapple = mix(0.82, 1.0, sstep(0.26, 0.74, fbmWorld(vec3(pW.x * 0.95 + uTime * 0.04, 1.4, pW.z * 0.95))));
-    float cosIw = max(0.05, dot(-sunTo, Nw));
-    float fresnelT = 1.0 - (0.02 + 0.98 * pow(1.0 - cosIw, 5.0));
-    vec3 waterAtten = exp(-vec3(0.18, 0.030, 0.026) * pathLen);
-    float facingSun = max(0.0, dot(gWn, -refrW));
-
-    // Vivid high-contrast cellular caustic web (bright golden-aqua filaments pop against deep turquoise troughs, Concept v4!)
-    float causFine = organicCaustic(pW.xz * 1.18 + Nw.xz * 1.38, uTime);
-    float causticNet = mix(1.0, (0.14 + waveCaus * 1.46 + causFine * 1.88), uCausticsOn);
-    reflectedLight.directDiffuse += diffuseColor.rgb * vec3(0.96, 1.50, 1.34) * waterAtten
-      * (3.25 * causticNet * portVis * canopyDapple * inPool * facingSun * fresnelT * inUseWeight);
+    vec2 entryUV=(pW.xz-uSunBounds.xy)/uSunBounds.zw;
+    float visible=${matClass===4||matClass===5?'texture2D(uPoolSun,entryUV).r':'0.'};
+    float cosIw = clamp(dot(-sunTo,Nw),0.0,1.0);
+    float fresnelT = 0.98*(1.0-pow(1.0-cosIw,5.0));
+    vec3 waterAtten = exp(-vec3(0.18,0.042,0.032)*pathLen);
+    float facingSun = max(0.0,dot(gWn,-refrW));
+    float focus = mix(1.0,waveCaus,uCausticsOn);
+    reflectedLight.directDiffuse += material.diffuseColor*uIncidentSun*waterAtten
+      * (RECIPROCAL_PI*0.50*focus*visible*inPool*facingSun*fresnelT*inUseWeight);
   }
 
-  // B. SPECULARLY REFLECTED WATER CAUSTICS ON BARREL VAULT, RIBS, SOUTH & EAST WALLS (locked to same wave field!)
-  // Accounts for real +/-14 deg rippled water facet slopes fanning reflected sunbeams upward onto the curved barrel vault!
-  if (uCausticsOn > 0.5 && (uMatClass == 1 || uMatClass == 2 || uMatClass == 7 || uMatClass == 8) && gWp.y > 2.2) {
-    vec3 reflDir = normalize(vec3(sunTo.x * 0.85, -sunTo.y * 1.82, sunTo.z * 0.65));
-    if (reflDir.y > 0.12) {
-      float tUp = gWp.y / reflDir.y;
-      vec3 pWater = gWp - reflDir * tUp;
-      float inPoolX = sstep(3.6, 6.2, pWater.x) * sstep(32.4, 29.8, pWater.x);
-      float inPoolZ = sstep(2.4, 4.8, pWater.z) * sstep(17.8, 15.2, pWater.z);
-      float portV = 0.44 * portholeRayMask(pWater, sunTo)
-                  + 0.28 * portholeRayMask(pWater + vec3(0.85, 0.0, 0.75), sunTo)
-                  + 0.28 * portholeRayMask(pWater - vec3(0.85, 0.0, 0.75), sunTo);
-      float facingWater = clamp(dot(gWn, -reflDir) * 1.10 + 0.32, 0.0, 1.0);
-      float vaultWaveCaus = 0.0;
-      vec3 NwVault = poolWaveNormalAndCaustic(pWater.xz, uTime, vaultWaveCaus);
-      float causVault = vaultWaveCaus * 0.96 + organicCaustic(pWater.xz * 0.86 + NwVault.xz * 0.92, uTime * 0.90) * 0.94;
-      float distAtten = 1.0 / (1.0 + 0.0024 * tUp * tUp);
-      // Soft shoulder so vault caustics shimmer warmly in golden sunlight without blowing out springing beam!
-      float strength = inPoolX * inPoolZ * (0.28 + 0.72 * portV) * facingWater * distAtten * inUseWeight;
-      reflectedLight.directDiffuse += diffuseColor.rgb * vec3(1.48, 1.26, 0.80) * (causVault * 1.58 * strength);
+  // Inverse trace of a specular water reflection to an upper surface.
+  // Refine the level-water hit with a slope from the animated wave field.
+  #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+  if (uCausticsOn>0.5 && gWp.y>2.2 && gWp.z<20.0 &&
+      (uMatClass==1 || uMatClass==2 || uMatClass==7 || uMatClass==8)) {
+    vec3 ideal = reflect(sunTo,vec3(0,1,0));
+    vec3 seed = gWp - ideal*((gWp.y-surfaceY)/max(ideal.y,0.01));
+    float convergence;
+    vec3 slope = poolWaveNormalAndCaustic(seed.xz,uTime,convergence);
+    vec3 upward = reflect(sunTo,slope);
+    float path = (gWp.y-surfaceY)/max(upward.y,0.01);
+    vec3 entry = gWp-upward*path;
+    if (upward.y>0.0 && entry.x>5.5 && entry.x<30.5 && entry.z>3.75 && entry.z<16.25) {
+      vec3 samplePoint=mix(seed,entry,.25);
+      float vis=getShadow(directionalShadowMap[0],directionalLightShadows[0].shadowMapSize,-.00016,1.,uSunMatrix*vec4(samplePoint,1.));
+      convergence=1.+.65*(min(convergence,3.)-1.);
+      float incidence = clamp(dot(-sunTo,slope),0.0,1.0);
+      float fresnel = 0.02037+0.97963*pow(1.0-incidence,5.0);
+      float receiving = max(0.0,dot(gWn,-upward));
+      float footprint = 1.0/(1.0+0.012*path*path);
+      reflectedLight.directDiffuse += material.diffuseColor*uIncidentSun*RECIPROCAL_PI
+        * (vis*fresnel*receiving*footprint*convergence*inUseWeight);
     }
   }
+  #endif
 }
 
 // =====================================================================
 // REAL PLANAR SCENE REFLECTIONS ON GLAZED CERAMIC DECK & WET MARGINS (BOTH 1986 & RUIN!)
 // Uses live reflDeckRT rendered at planeY = 0.30 — restores glazed ceramic tile reflections + wet sheen!
 // =====================================================================
+// A flat shard sits 3 mm above the same slab as the reflection
+// camera. Its face transmits the floor and reflects the real window.
+if(uMatClass==15 && uDeckReflOn>0.5 && gWn.y>0.95){
+  vec2 screen=deckCaptureUV(gWp);
+  vec3 mirror=texture2D(uDeckReflMap,vec2(screen.x,1.-screen.y)).rgb;
+  reflectedLight.indirectSpecular=mirror*vec3(0.55,0.65,0.64);
+  reflectedLight.indirectDiffuse*=0.08;
+  reflectedLight.directDiffuse*=0.08;
+  reflectedLight.directSpecular*=0.08;
+}
+// Uncharted ladder foot under the slab.
+if(uMatClass==8 && dot(vBakedUv2,vBakedUv2)<1e-9){
+  reflectedLight.indirectDiffuse*=mix(.27,.11,uRuin)*mix(.42,1.,smoothstep(.3,.85,gWp.y));
+}
 if (uMatClass == 3 && uDeckReflOn > 0.5 && gWn.y > 0.75) {
-  vec2 ndcD = (vClipPos.xy / max(0.001, vClipPos.w)) * 0.5 + 0.5;
+  vec2 ndcD=deckCaptureUV(gWp);
   // Crisp ceramic tile grout & hand-laid per-tile micro-tilt distortion (glaze reflects, recessed matte grout does not!)
-  vec2 tileCell = abs(fract(gWp.xz * 2.0) - 0.5);
-  float groutMask = sstep(0.45, 0.492, max(tileCell.x, tileCell.y));
-  vec2 tileId = floor(gWp.xz * 2.0);
+  float groutMask = max(jointMask,groutDamage);
+  vec2 tileId = floor(gWp.xz * 2.5);
   vec2 tileTilt = (vec2(hash31(vec3(tileId, 1.7)), hash31(vec3(tileId, 5.3))) - 0.5) * 0.0085;
   float glazeAlive = clamp((1.0 - groutMask) * (1.0 - causalDust * 0.78 - causalMold * 0.68), 0.0, 1.0);
-  float baseGlaze = glazeAlive * mix(0.84, 0.34, uRuin);
+  float baseGlaze = glazeAlive * (1.0-uRuin) * pow(1.0-roughnessFactor, 3.0);
   float reflMask = max(baseGlaze, deckFilmWet * (1.0 - groutMask * 0.45));
+  reflMask=max(reflMask,pooled);
   if (reflMask > 0.03) {
     vec2 microPerturb = tileTilt * (1.0 - deckFilmWet * 0.65)
                       + vec2(nFine - 0.5, nMid - 0.5) * mix(0.0065, 0.0018, deckFilmWet)
                       + vec2(groutMask * 0.005, groutMask * 0.005);
-    vec2 rUV = clamp(vec2(ndcD.x, 1.0 - ndcD.y) + microPerturb, vec2(0.003), vec2(0.997));
+    vec2 rUV = clamp(vec2(ndcD.x, 1.0 - ndcD.y) + microPerturb*(1.-.85*pooled)+rippleUV, vec2(0.003), vec2(0.997));
 
     // Roughness-aware 5-tap reflection filter: crisp glazed ceramic reflections + mirror-sharp wet margins!
     float blurR = mix(0.0052, 0.0010, sstep(0.08, 0.80, deckFilmWet));
@@ -1380,21 +1778,38 @@ if (uMatClass == 3 && uDeckReflOn > 0.5 && gWn.y > 0.75) {
 
     vec3 viewDirW = normalize(cameraPosition - gWp);
     float NdotVW = max(dot(gWn, viewDirW), 0.03);
-    float fresnelWet = 0.065 + 0.935 * pow(1.0 - NdotVW, 3.4);
-    float reflWeight = clamp(fresnelWet * reflMask * mix(0.96, 1.08, uRuin) + reflMask * reflMask * mix(0.12, 0.08, uRuin), 0.0, 0.86);
+    float fresnelWet = mix(0.04, 0.021, deckFilmWet) + mix(0.96, 0.979, deckFilmWet) * pow(1.0 - NdotVW, 5.0);
+    fresnelWet += .045*pooled*(1.-fresnelWet);
+    float reflWeight = clamp(fresnelWet * reflMask, 0.0, 0.86);
 
     // Energy-conserving glazed ceramic + thin water film reflection over deck tiles
-    reflectedLight.directDiffuse *= (1.0 - reflWeight * 0.56);
-    reflectedLight.indirectDiffuse *= (1.0 - reflWeight * 0.60);
-    reflectedLight.indirectSpecular += deckRefl * reflWeight;
+    reflectedLight.directDiffuse *= (1.0 - reflWeight);
+    reflectedLight.indirectDiffuse *= (1.0 - reflWeight);
+    // Replace the probe where the planar capture supplies the same reflection.
+    reflectedLight.indirectSpecular = mix(reflectedLight.indirectSpecular, deckRefl * fresnelWet, reflMask);
   }
 }
 `);
+    // Do not let non-finite specular values poison the HDR mip chain.
+    shader.fragmentShader=shader.fragmentShader.replace('#include <opaque_fragment>',`
+      if(any(isnan(outgoingLight))||any(isinf(outgoingLight))) outgoingLight=diffuseColor.rgb*.2;
+      outgoingLight=clamp(outgoingLight,vec3(0.),vec3(60000.));
+      #include <opaque_fragment>`);
   };
   return mat;
 }
 
+// CUDA exports the undeformed canopy at the comparison time of 12 s.
+// Subtract its reference displacement from the travelling gust in both passes.
+const leafMotion=`
+  float tWind=uTime-12.;
+  float bend=position.x*.72+position.y*.55;
+  float tip=position.z*1.3+position.y*1.1;
+  transformed.x+=.053*(sin(bend+1.15*tWind)-sin(bend));
+  transformed.z+=.018*(cos(tip+2.4*tWind)-cos(tip));`;
+
 export function createMaterials(THREE) {
+  directLights=THREE.ShaderChunk.lights_fragment_begin.replace('getShadow( directionalShadowMap','apertureShadow( directionalShadowMap');
   SHARED_UNIFORMS.uSunToInUse.value = new THREE.Vector3(...normalize3(SPEC.lighting.inuse.sunTo));
   SHARED_UNIFORMS.uSunToRuin.value  = new THREE.Vector3(...normalize3(SPEC.lighting.ruin.sunTo));
   SHARED_UNIFORMS.uGIScales.value   = new THREE.Vector4(
@@ -1437,21 +1852,25 @@ export function createMaterials(THREE) {
   SHARED_UNIFORMS.uDebrisNrm.value     = loadEmbeddedTexture(THREE, VOL_TEXTURES.debris_nrm, volLinOpts);
   SHARED_UNIFORMS.uDebrisRma.value     = loadEmbeddedTexture(THREE, VOL_TEXTURES.debris_rma, volLinOpts);
 
-  const wallTileTex = makeTileTextures(THREE, {
+  const trimTileTex = makeTileTextures(THREE, {
     size: 512, tiles: 8, baseRGB: [222, 232, 228], varRGB: [10, 10, 10], groutRGB: [152, 166, 162], speckle: 3,
     tileRough: 0.13, roughVar: 0.09, groutRough: 0.94, tiltAmp: 0.052,
   });
+  const wallTileTex = makeTileTextures(THREE, {
+    continuous:true, tiles:8, baseRGB:[222,232,228], varRGB:[10,10,10],
+    groutRGB:[152,166,162], speckle:3, tileRough:.13,roughVar:.09,tiltAmp:.028,
+  });
   const deckTileTex = makeTileTextures(THREE, {
+    continuous:true,
     size: 512, tiles: 8, baseRGB: [194, 206, 200], varRGB: [12, 12, 11], groutRGB: [128, 140, 136], speckle: 5,
     tileRough: 0.22, roughVar: 0.12, groutRough: 0.95, tiltAmp: 0.042,
   });
   const poolWallTex = makeTileTextures(THREE, {
-    size: 512, tiles: 16, baseRGB: [172, 214, 220], varRGB: [16, 14, 14], groutRGB: [110, 152, 158], speckle: 3,
+    continuous:true, packGlaze:true,
+    size: 512, tiles: 16, baseRGB: basinGlaze.wall, varRGB: [16, 14, 14], groutRGB: [110, 152, 158], speckle: 3,
     tileRough: 0.12, roughVar: 0.08, groutRough: 0.94, tiltAmp: 0.048,
   });
   const poolFloorTex = makePoolFloorTexture(THREE);
-  const plasterTex = makePlasterTextures(THREE, [224, 230, 224], 9);
-  const concreteTex = makePlasterTextures(THREE, [212, 218, 212], 12);
   const gutterTex = makeGutterTexture(THREE);
   const blockNumTex = makeBlockNumbersTexture(THREE);
   const blockNumRuinTex = makeBlockNumbersRuinTexture(THREE);
@@ -1463,28 +1882,23 @@ export function createMaterials(THREE) {
   const mats = {};
 
   mats.vaultConcrete = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: plasterTex.map, bumpMap: plasterTex.bumpMap, bumpScale: 0.015,
-    color: 0xf4f7f2, roughness: 0.84, metalness: 0.0,
+    color: 0xe2e5df, roughness: 0.84, metalness: 0.0,
   }), 1, true);
 
   mats.vaultRib = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: concreteTex.map, bumpMap: concreteTex.bumpMap, bumpScale: 0.018,
-    color: 0xedf2ec, roughness: 0.80, metalness: 0.0,
+    color: 0xffffff, roughness: 0.80, metalness: 0.0,
   }), 1, true);
 
   mats.columnConcrete = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: concreteTex.map, bumpMap: concreteTex.bumpMap, bumpScale: 0.016,
-    color: 0xeff4ef, roughness: 0.78, metalness: 0.0,
+    color: 0xdde2dc, roughness: 0.78, metalness: 0.0,
   }), 2, true);
 
   mats.portholeConcrete = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: concreteTex.map, bumpMap: concreteTex.bumpMap, bumpScale: 0.014,
-    color: 0xf3f7f2, roughness: 0.76, metalness: 0.0,
+    color: 0xd1d6d1, roughness: 0.76, metalness: 0.0,
   }), 2, true);
 
   mats.wallPlaster = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: plasterTex.map, bumpMap: plasterTex.bumpMap, bumpScale: 0.016,
-    color: 0xeaf0ea, roughness: 0.82, metalness: 0.0,
+    color: 0xd0d6d0, roughness: 0.82, metalness: 0.0,
   }), 2, true);
 
   mats.wallTile = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
@@ -1498,28 +1912,30 @@ export function createMaterials(THREE) {
   }), 3, true, true);
 
   mats.poolFloorTile = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: poolFloorTex.map, bumpMap: poolFloorTex.bumpMap, bumpScale: 0.012,
-    roughnessMap: poolFloorTex.roughnessMap, roughness: 1.0, color: 0xffffff, metalness: 0.0,
+    map: poolFloorTex.map,
+    roughness: 1.0, color: 0xffffff, metalness: 0.0,
   }), 4, true, true);
 
   mats.poolWallTile = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     map: poolWallTex.map, normalMap: poolWallTex.normalMap, normalScale: new THREE.Vector2(0.80, 0.80),
-    roughnessMap: poolWallTex.roughnessMap, roughness: 1.0, color: 0xffffff, metalness: 0.0,
+    roughness: 1.0, color: 0xffffff, metalness: 0.0,
   }), 5, true, true);
 
+  mats.wallTile.userData.uvScale=1/(ceramics.large.pitch*8);
+  mats.deckTile.userData.uvScale=1/(ceramics.large.pitch*8);
+  mats.poolWallTile.userData.uvScale=1/(ceramics.small.pitch*16);
   mats.cosmicMosaic = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     map: mosaicMap, bumpMap: poolFloorTex.bumpMap, bumpScale: 0.010,
     color: 0xffffff, roughness: 0.24, metalness: 0.06,
   }), 7, true, true);
 
   mats.towerConcrete = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: concreteTex.map, bumpMap: concreteTex.bumpMap, bumpScale: 0.014,
-    color: 0xe3ebe6, roughness: 0.74, metalness: 0.0,
+    color: 0xc5ceca, roughness: 0.74, metalness: 0.0,
   }), 8, true);
 
   mats.poolCoping = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: wallTileTex.map, normalMap: wallTileTex.normalMap, normalScale: new THREE.Vector2(0.85, 0.85),
-    roughnessMap: wallTileTex.roughnessMap, roughness: 1.0, color: 0x6eaeb0, metalness: 0.0,
+    map: trimTileTex.map, normalMap: trimTileTex.normalMap, normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: trimTileTex.roughnessMap, roughness: 1.0, color: 0x6eaeb0, metalness: 0.0,
   }), 0, false, true);
 
   // UV2-BAKED turquoise glazed ceramic pilasters along South arcade (samples TRUE RTX 5090 skylight+porthole GI!)
@@ -1528,35 +1944,68 @@ export function createMaterials(THREE) {
     roughnessMap: wallTileTex.roughnessMap, roughness: 1.0, color: 0x74b8bc, metalness: 0.0,
   }), 2, true, true);
 
-  // Clean translucent architectural vestibule door glass (1986) — NO tile texture! Reveals real 8.2m 3D corridor depth behind! (INTERVENE #46 & #47!)
+  mats.pilasterTile.userData.uvScale=mats.wallTile.userData.uvScale;
+  mats.reededGlass=reededGlass(THREE);
+  mats.frostedGlass=frostedGlass(THREE,SHARED_UNIFORMS.uRuin);
+  // Paper found in a changing room: notices, timetables, log sheets
+  // and their blank reverses. Leave gutters for mipmap filtering.
+  const paper=makeCanvas(1024,768), ink=paper.getContext('2d');
+  ink.scale(2,2);
+  for(let i=0;i<4;i++){
+    ink.save();
+    ink.translate((i%2)*256,Math.floor(i/2)*192);
+    ink.beginPath(); ink.rect(0,0,256,192); ink.clip();
+    ink.fillStyle=['#b1a783','#9d9e86','#aaa17e','#958965'][i];
+    ink.fillRect(0,0,256,192);
+    ink.fillStyle=['#683e2e','#425654','#49483b','#736843'][i];
+    ink.font='bold 12px serif';
+    ink.globalAlpha=0.68;
+    ink.fillText(['БАСЕЙН «ЛАЗУРНИЙ»','РОЗКЛАД ЗАНЯТЬ','ЖУРНАЛ ОБЛІКУ',''][i],15,25);
+    if(i===0) ink.fillRect(15,30,224,2);
+    if(i===1 || i===2){
+      for(let x=15;x<=240;x+=i===1?32:56) ink.fillRect(x,40,0.6,132);
+      for(let y=40;y<=172;y+=12) ink.fillRect(15,y,224,0.55);
+    }
+    if(i<3) for(let y=44;y<171;y+=i===0?5:12) for(let x=18;x<234;x+=i===0?75:i===1?32:56){
+      const n=hash2(x+11*i,y);
+      if(n<0.12+i*0.14) continue;
+      ink.globalAlpha=0.2+n*0.42;
+      const width=(i===0?68:i===1?24:46)*(0.4+0.6*n);
+      for(let word=0;word<width;word+=9) ink.fillRect(x+word,y,4+4*hash2(word,y),1.4);
+    }
+    ink.globalAlpha=1;
+    for(let j=0;j<18;j++){
+      const x=hash2(i+j,81)*256,y=hash2(61,j+i)*192;
+      const stain=ink.createRadialGradient(x,y,0,x,y,3+hash2(j*i,7)*31);
+      stain.addColorStop(0,'rgba(67,46,12,0.18)');
+      stain.addColorStop(0.85,'rgba(80,48,16,0.24)');
+      stain.addColorStop(1,'rgba(56,28,8,0)');
+      ink.fillStyle=stain;ink.fillRect(x-36,y-36,72,72);
+    }
+    ink.restore();
+  }
+  const print=new THREE.CanvasTexture(paper);
+  print.colorSpace=THREE.SRGBColorSpace;
+  print.anisotropy=4;
+  mats.oldPaper=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    map:print,roughness:0.93,side:THREE.DoubleSide
+  }),14,false);
   mats.vestibuleDoor = new THREE.MeshPhysicalMaterial({
     color: 0xd8eae8, transparent: true, opacity: 0.14,
     roughness: 0.08, metalness: 0.02, reflectivity: 0.72,
     depthWrite: false, side: THREE.DoubleSide,
   });
 
-  // Far corridor frosted end-window (luminous cool daylight horizon at z=28.2m giving unmistakable 3D perspective depth!)
-  mats.corridorFarWindow = new THREE.MeshBasicMaterial({
-    color: 0xc8dcd8,
-  });
-  mats.corridorFarWindow.onBeforeCompile = (shader) => {
-    shader.uniforms.uRuin = SHARED_UNIFORMS.uRuin;
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uRuin;')
-      .replace('#include <color_fragment>', `#include <color_fragment>
-      diffuseColor.rgb = mix(vec3(1.45, 1.56, 1.54), vec3(0.76, 0.84, 0.80), uRuin);`);
-  };
-
   mats.gutterGrate = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     map: gutterTex, color: 0xd0dcd8, roughness: 0.52, metalness: 0.08,
   }), 3, false);
 
   mats.startingBlockBase = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: concreteTex.map, color: 0xdfe7e3, roughness: 0.52, metalness: 0.0,
+    color: 0xdfe7e3, roughness: 0.52, metalness: 0.0,
   }), 2, true);
 
   mats.startingBlockTop = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: concreteTex.map, color: 0x458b94, roughness: 0.68, metalness: 0.0,
+    color: 0x458b94, roughness: 0.68, metalness: 0.0,
   }), 9, true);
 
   // Route ALL secondary interior items through GI-aware shading so ZERO items glow artificially in dark Ruin!
@@ -1571,23 +2020,29 @@ export function createMaterials(THREE) {
   }), 0, false);
 
   mats.benchWood = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: concreteTex.map, color: 0xd8d3c4, roughness: 0.72, metalness: 0.0,
+    color: 0xd8d3c4, roughness: 0.72, metalness: 0.0,
   }), 0, true);
 
   mats.doorDark = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     color: 0x26393c, roughness: 0.65, metalness: 0.1,
   }), 2, true);
 
+  mats.drainSilt = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    color:0x685939,roughness:0.81,metalness:0
+  }),0,false);
   mats.rubberTread = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     color: 0x1e3034, roughness: 0.86, metalness: 0.0,
   }), 0, false);
 
+  mats.lockerEnamel=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    color:0x648280,roughness:.43,metalness:.26
+  }),6,true);
   mats.steelFrame = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     color: 0x5c6b6d, roughness: 0.44, metalness: 0.72,
   }), 6, false);
 
   mats.steelChrome = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    color: 0xcbd5d6, roughness: 0.22, metalness: 0.90,
+    color: 0xb8c4c6, roughness: 0.22, metalness: 0.88,
   }), 6, false);
 
   mats.brassMetal = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
@@ -1595,12 +2050,23 @@ export function createMaterials(THREE) {
   }), 6, false);
 
   mats.radiatorMetal = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    color: 0xa2b6b2, roughness: 0.48, metalness: 0.35,
+    color: 0x95a9a5, roughness: 0.48, metalness: 0.35,
   }), 6, false);
 
+  mats.ringShell=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    color:0xb8422d,roughness:0.52
+  }),11,true);
+  mats.ringBand=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    color:0xd8d6bf,roughness:0.48
+  }),12,true);
+  const braid=ropeTexture(THREE);
+  mats.ringRope=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    color:0xccc7aa,roughness:0.88,map:braid,bumpMap:braid,bumpScale:0.0012
+  }),13,false);
+
   mats.lifeguardRed = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    color: 0xc24833, roughness: 0.52, metalness: 0.0,
-  }), 9, true);
+    color: 0xd43d22, roughness: 0.52, metalness: 0.0,
+  }), 10, false);
 
   // Sputnik opalescent glass globes (GI-aware + emissive dynamically controlled by state!)
   mats.lampGlobe = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
@@ -1611,15 +2077,20 @@ export function createMaterials(THREE) {
     metalness: 0.0,
   }), 0, false);
 
-  mats.laneFloatRed   = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({ color: 0xc63c2c, roughness: 0.42, metalness: 0.0 }), 0, false);
-  mats.laneFloatWhite = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({ color: 0xedf2ef, roughness: 0.42, metalness: 0.0 }), 0, false);
-  mats.laneFloatBlue  = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({ color: 0x1c6596, roughness: 0.42, metalness: 0.0 }), 0, false);
+  mats.laneFloatRed   = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({ color: floatColors.laneFloatRed, roughness: 0.42, metalness: 0.0 }), 0, false);
+  mats.laneFloatWhite = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({ color: floatColors.laneFloatWhite, roughness: 0.42, metalness: 0.0 }), 0, false);
+  mats.laneFloatBlue  = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({ color: floatColors.laneFloatBlue, roughness: 0.42, metalness: 0.0 }), 0, false);
 
   mats.glassClean = new THREE.MeshPhysicalMaterial({
     color: 0xffffff, transparent: true, opacity: 0.06,
     roughness: 0.04, metalness: 0.02, reflectivity: 0.68,
     depthWrite: false, side: THREE.DoubleSide,
   });
+  // Clear glass transmits the background. No diffuse solar projection.
+  mats.glassClean.onBeforeCompile=shader=>{
+    shader.fragmentShader=shader.fragmentShader.replace('#include <lights_fragment_end>',
+      '#include <lights_fragment_end>\nreflectedLight.directDiffuse=vec3(0.);');
+  };
   mats.glassDirty = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     color: 0x5c6e68, transparent: true, opacity: 0.28,
     roughness: 0.42, metalness: 0.12,
@@ -1628,17 +2099,17 @@ export function createMaterials(THREE) {
 
   // Ruin debris (GI-aware muted weathered plaster & glass shards — ZERO glowing white confetti!)
   mats.glassShard = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    color: 0x627c7a, transparent: true, opacity: 0.68,
-    roughness: 0.18, metalness: 0.22, side: THREE.DoubleSide,
-  }), 0, false);
+    color: 0x869ea2, transparent: true, opacity: 0.45, depthWrite:false,
+    roughness: 0.18, metalness: 0.10, side: THREE.FrontSide,
+  }), 15, false);
   mats.plasterFlake = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
     color: 0x8e968e, roughness: 0.92, metalness: 0.0,
-  }), 0, false);
-  // 3D Hero Fallen Silver Birch Leaves on Deck & Pool Basin (uses real birch leaf cutout + warm ochre/russet vertex tint!)
+  }), 14, false);
+  // Individual curled leaves carry their own pigment and raised veins.
   mats.fallenLeaf = enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
-    map: leafMap, color: 0x9c7b3c, alphaTest: 0.34,
+    ...dryLeafMaps(THREE),
     roughness: 0.72, metalness: 0.0, side: THREE.DoubleSide,
-  }), 0, false);
+  }), 14, false);
 
   mats.exteriorConcrete = new THREE.MeshStandardMaterial({
     color: 0x454e4c, roughness: 0.92, metalness: 0.0, shadowSide: THREE.DoubleSide,
@@ -1715,7 +2186,7 @@ gl_FragColor.rgb = mix(gl_FragColor.rgb, bHazeCol, bHaze * 0.62);
     const m = new THREE.MeshStandardMaterial({
       map: leafMap,
       color: tintHex,
-      alphaTest: 0.30,
+      alphaTest: 0.36,
       roughness: 0.62,
       metalness: 0.0,
       side: THREE.DoubleSide,
@@ -1729,10 +2200,7 @@ gl_FragColor.rgb = mix(gl_FragColor.rgb, bHazeCol, bHaze * 0.62);
       shader.uniforms.uSunToRuin = SHARED_UNIFORMS.uSunToRuin;
       shader.vertexShader = 'uniform float uTime;\nvarying vec3 vLeafWp;\nvarying vec3 vLeafN;\n' + shader.vertexShader
         .replace('#include <begin_vertex>', `#include <begin_vertex>
-        float sway = sin(uTime * 1.15 + position.x * 0.72 + position.y * 0.55) * 0.075;
-        float flutter = cos(uTime * 2.4 + position.z * 1.3 + position.y * 1.1) * 0.025;
-        transformed.x += sway;
-        transformed.z += flutter;`)
+        ${leafMotion}`)
         .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>
         vLeafWp = (modelMatrix * vec4(transformed, 1.0)).xyz;
         vLeafN = normalize(mat3(modelMatrix) * objectNormal);`);
@@ -1786,6 +2254,21 @@ gl_FragColor.rgb = mix(gl_FragColor.rgb, lHazeCol, lHaze * 0.44);
   mats.birchLeafInUse = makeLeafMat(0x889476, false);
   mats.birchLeafRuin  = makeLeafMat(0x748066, true);
 
+  mats.clockRim=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    color:0xb7bdbb,roughness:.165,metalness:.94
+  }),6,false);
+  for(const name of ['clockDial','clockAged']){
+    mats[name]=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+      map:dialTexture(THREE,name==='clockAged'),roughness:name==='clockDial'?.38:.75
+    }),0,false);
+  }
+  mats.clockHand=enhanceArchitecturalMaterial(new THREE.MeshStandardMaterial({
+    color:0x1f2726,metalness:.08,roughness:.42
+  }),0,false);
+  mats.clockGlass=new THREE.MeshStandardMaterial({color:0x141919,roughness:.055,
+    metalness:0,transparent:true,opacity:.11,depthWrite:false});
+  applySurfaces(THREE,mats,loadEmbeddedTexture);
+  for(const [key,mat] of Object.entries(mats)) mat.name=key;
   return { mats, leafMap };
 }
 
@@ -1793,21 +2276,49 @@ export function attachSwayingLeafShadows(THREE, foliageMeshes, leafMap) {
   const depthMat = new THREE.MeshDepthMaterial({
     depthPacking: THREE.RGBADepthPacking,
     map: leafMap,
-    alphaTest: 0.34,
+    alphaTest: 0.36,
     side: THREE.DoubleSide,
   });
   depthMat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = SHARED_UNIFORMS.uTime;
-    shader.vertexShader = 'uniform float uTime;\n' + shader.vertexShader.replace(
+    shader.uniforms.uRuin = SHARED_UNIFORMS.uRuin;
+    // Stochastic coverage in the directional depth map. The hash is
+    // fixed per shadow texel and decorrelated per four-vertex leaf card.
+    shader.fragmentShader = 'uniform float uRuin; varying float vCard;\n'+shader.fragmentShader.replace(
+      '#include <alphatest_fragment>', `#include <alphatest_fragment>
+      vec3 p=fract(vec3(floor(gl_FragCoord.xy),vCard)*vec3(.1031,.1030,.0973));
+      p+=dot(p,p.yzx+33.33);
+      float rank=fract((p.x+p.y)*p.z);
+      if(rank<mix(${canopy[0]},${canopy[1]},uRuin))discard;`);
+    shader.vertexShader = 'varying float vCard;\nuniform float uTime;\n' + shader.vertexShader.replace(
       '#include <begin_vertex>',
       `#include <begin_vertex>
-      float sway = sin(uTime * 1.15 + position.x * 0.72 + position.y * 0.55) * 0.075;
-      float flutter = cos(uTime * 2.4 + position.z * 1.3 + position.y * 1.1) * 0.025;
-      transformed.x += sway;
-      transformed.z += flutter;`
+      vCard=float(gl_VertexID/4);
+      ${leafMotion}`
     );
   };
   for (const mesh of foliageMeshes) {
     mesh.customDepthMaterial = depthMat;
   }
+}
+
+export function attachPaneShadows(T,root){
+  const depths=new Map();
+  root.traverse(obj=>{
+    if(!obj.isMesh)return;
+    const key=obj.userData.bake?.matKey;
+    if(!obj.castShadow || !Object.hasOwn(glazing,key))return;
+    if(!depths.has(key)){
+      const depth=new T.MeshDepthMaterial({depthPacking:T.RGBADepthPacking,side:T.DoubleSide});
+      depth.customProgramCacheKey=()=>key+'-transmit';
+      depth.onBeforeCompile=shader=>{
+        shader.fragmentShader=shader.fragmentShader.replace('#include <alphatest_fragment>',`
+          #include <alphatest_fragment>
+          float rank=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+          if(rank<${glazing[key]})discard;`);
+      };
+      depths.set(key,depth);
+    }
+    obj.customDepthMaterial=depths.get(key);
+  });
 }

@@ -7,7 +7,7 @@
 import { SPEC, normalize3 } from './spec.js';
 import { SHARED_UNIFORMS } from './materials.js';
 
-export function createSkyAndLights(THREE, scene, lampPositions) {
+export function createSkyAndLights(THREE, scene) {
   // 1. Physical Sky Dome with atmospheric woodland horizon mist + true solar disc at -sunTo
   const skyGeo = new THREE.SphereGeometry(140, 32, 20);
   const skyMat = new THREE.ShaderMaterial({
@@ -19,6 +19,7 @@ export function createSkyAndLights(THREE, scene, lampPositions) {
       uSunDir: { value: new THREE.Vector3(...normalize3(SPEC.lighting.inuse.sunTo)).negate() },
       uSunColor: { value: new THREE.Color(...SPEC.lighting.inuse.sunColor) },
       uSkyPower: { value: SPEC.lighting.inuse.skyIntensity },
+      uRain: SHARED_UNIFORMS.uRain,
       uRuin: SHARED_UNIFORMS.uRuin,
     },
     vertexShader: /* glsl */`
@@ -34,6 +35,7 @@ export function createSkyAndLights(THREE, scene, lampPositions) {
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
       uniform float uSkyPower;
+      uniform float uRain;
       uniform float uRuin;
       varying vec3 vDir;
       float sstep(float a, float b, float x) {
@@ -94,6 +96,7 @@ export function createSkyAndLights(THREE, scene, lampPositions) {
         // Gentle atmospheric solar aureole (kept soft so sky never blows out to flat white!)
         float sDot = max(dot(d, normalize(uSunDir)), 0.0);
         sky += uSunColor * (pow(sDot, 8.0) * 0.14 + pow(sDot, 96.0) * 0.55) * (1.0 - forestMask * 0.85);
+        sky=mix(sky,vec3(.31,.39,.45)*(.9+.2*d.y),uRain*.76*smoothstep(.01,.16,d.y));
         gl_FragColor = vec4(sky, 1.0);
       }
     `,
@@ -120,16 +123,8 @@ export function createSkyAndLights(THREE, scene, lampPositions) {
   const hemi = new THREE.HemisphereLight(0x88a8c0, 0x26383a, 0.01);
   scene.add(hemi);
 
-  // 4 gentle warm-cream Sputnik specular ceiling fill lights (1986 ON, Ruin 0.0 OFF!)
-  // Subtle intensity so barrel vault stays crisp luminous pale-mint daylight + turquoise pool bounce!
-  const lampLights = [];
-  for (const lx of [7.2, 15.3, 23.4, 30.0]) {
-    const pl = new THREE.PointLight(0xffe6c4, 1.0, 12.0, 1.8);
-    pl.position.set(lx, SPEC.lamps.hangY - 0.15, 10.0);
-    scene.add(pl);
-    lampLights.push(pl);
-  }
-
+  // The in-use sky atlas integrates direct irradiance from all twelve
+  // suspended fixtures. Their visible globes are emissive in that era.
   const vInUse = new THREE.Vector3(...normalize3(SPEC.lighting.inuse.sunTo));
   const vRuin  = new THREE.Vector3(...normalize3(SPEC.lighting.ruin.sunTo));
   const curSunTo = new THREE.Vector3();
@@ -147,7 +142,12 @@ export function createSkyAndLights(THREE, scene, lampPositions) {
     const sg = cfgA.sunColor[1] * (1 - ruinBlend) + cfgB.sunColor[1] * ruinBlend;
     const sb = cfgA.sunColor[2] * (1 - ruinBlend) + cfgB.sunColor[2] * ruinBlend;
     sun.color.setRGB(sr, sg, sb);
-    sun.intensity = (cfgA.sunIntensity * 0.28) * (1 - ruinBlend) + (cfgB.sunIntensity * 0.42) * ruinBlend;
+    // One cloud envelope drives direct light, reflection, refraction and air.
+    const t=ruinBlend;
+    const cloud=1.0-.57*SHARED_UNIFORMS.uRain.value-Math.sin(Math.PI*t)*(0.29+0.18*Math.cos(49*t)+0.09*Math.sin(121*t));
+    sun.intensity=cloud*THREE.MathUtils.lerp(cfgA.sunIntensity*0.24,cfgB.sunIntensity*0.56,t);
+    SHARED_UNIFORMS.uIncidentSun.value.set(sr,sg,sb)
+      .multiplyScalar(cloud*THREE.MathUtils.lerp(cfgA.sunIntensity,cfgB.sunIntensity,t));
 
     // Dynamically scale pool-hall reflection probe IBL (glazed ceramic tiles catch crisp warm porthole & skylight reflections!)
     scene.environmentIntensity = THREE.MathUtils.lerp(1.72, 1.12, ruinBlend);
@@ -169,7 +169,7 @@ export function createSkyAndLights(THREE, scene, lampPositions) {
     skyMat.uniforms.uSkyPower.value = cfgA.skyIntensity * (1 - ruinBlend) + cfgB.skyIntensity * ruinBlend;
 
     const lampOn = Math.max(0.0, 1.0 - ruinBlend * 1.4);
-    for (const pl of lampLights) pl.intensity = lampOn * 2.8;
+
     if (lampMat) {
       lampMat.emissiveIntensity = lampOn * 1.65;
       lampMat.color.setRGB(
@@ -184,12 +184,15 @@ export function createSkyAndLights(THREE, scene, lampPositions) {
 }
 
 export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
+  const still=new URLSearchParams(location.search).has('still');
   const rtParams = {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
     type: THREE.HalfFloatType,
   };
   const sceneRT = new THREE.WebGLRenderTarget(1920, 1080, rtParams);
+  sceneRT.texture.generateMipmaps = true;
+  sceneRT.texture.minFilter = THREE.LinearMipmapLinearFilter;
   sceneRT.depthTexture = new THREE.DepthTexture(1920, 1080);
   sceneRT.depthTexture.type = THREE.FloatType;
 
@@ -287,7 +290,7 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
       uCamPos: { value: new THREE.Vector3() },
       uSunTo: { value: new THREE.Vector3() },
       uSunColor: { value: new THREE.Vector3(1, 0.94, 0.84) },
-      uSunIrr: { value: 5.5 },
+      uIncidentSun: SHARED_UNIFORMS.uIncidentSun,
       uTime: SHARED_UNIFORMS.uTime,
       uRuin: SHARED_UNIFORMS.uRuin,
       uShaftsOn: { value: 1.0 },
@@ -303,7 +306,7 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
       uniform vec3 uCamPos;
       uniform vec3 uSunTo;
       uniform vec3 uSunColor;
-      uniform float uSunIrr;
+      uniform vec3 uIncidentSun;
       uniform float uTime;
       uniform float uRuin;
       uniform float uShaftsOn;
@@ -362,37 +365,6 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
         return (step(zRef, d0) + step(zRef, d1) + step(zRef, d2)) * 0.33333;
       }
 
-      // Physical porthole aperture test along -uSunTo: rays passing through the 6 circular portholes & mullions
-      // AND physically clearing the North pool deck coping (strictly zero leaking beneath solid pool deck or walls!).
-      float portholeAperture(vec3 sp) {
-        if (uSunTo.z <= 0.05 || sp.z <= 0.15) return 0.0;
-        // Physical interior shadow check: if sample is inside the deep basin below deck level (y < 0.30, z > 3.75),
-        // the sun ray toward -uSunTo MUST clear the North pool coping at z = 3.75 (y >= 0.31)!
-        if (sp.z > 3.75 && sp.y < 0.30) {
-          float tDeck = (sp.z - 3.75) / uSunTo.z;
-          float yAtCoping = sp.y - uSunTo.y * tDeck;
-          if (yAtCoping < 0.31) return 0.0;
-        }
-        float tHit = sp.z / uSunTo.z;
-        vec3 W = sp - uSunTo * tHit;
-        float best = 0.0;
-        for (int i = 0; i < 6; i++) {
-          float cx = 4.5 + float(i) * 5.4;
-          float d = length(vec2(W.x - cx, W.y - 4.49));
-          float openC = sstep(1.38, 1.05, d);
-          // Steel window mullions slice the beam cleanly into sunlit panes
-          float mX = sstep(0.025, 0.085, abs(abs(W.x - cx) - 0.68)) * sstep(0.025, 0.085, abs(W.x - cx));
-          float mY = sstep(0.025, 0.085, abs(abs(W.y - 4.49) - 0.65)) * sstep(0.025, 0.085, abs(W.y - 4.49));
-          best = max(best, openC * (0.06 + 0.94 * mX * mY));
-        }
-        if (best < 0.01) return 0.0;
-        // Organic dappled birch-canopy gaps (sunlight streaming between leaves & branches — warm white, NOT green!)
-        float g1 = noise3D(vec3(W.x * 2.2 + uTime * 0.04, W.y * 2.2, 1.7));
-        float g2 = noise3D(vec3(W.x * 5.0 - uTime * 0.06, W.y * 4.6, 5.3));
-        float canopyGap = sstep(0.26, 0.78, g1 * 0.64 + g2 * 0.36);
-        return best * (0.22 + 0.78 * canopyGap);
-      }
-
       // Dual-lobe Mie aerosol/dust phase function synced 1:1 with pathtracer.cu:
       // Forward lobe (humid mist/large dust) + gentle back/side-scatter lobe (fine plaster dust)
       float dustPhase(float cosTheta, float g1) {
@@ -418,7 +390,8 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
         float cosTheta = dot(rayDir, -normalize(uSunTo));
         float pW = dustPhase(cosTheta, mix(0.62, 0.68, uRuin));
 
-        const int STEPS = 72;
+        // Short segments need fewer samples for the same spatial density.
+        ${still?'const int STEPS=72;':'int STEPS=int(clamp(ceil(rayDist*3.2),12.,56.));'}
         float stepLen = rayDist / float(STEPS);
         float jitter = ign(gl_FragCoord.xy);
         float accumSun = 0.0;
@@ -429,24 +402,16 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
           vec3 sp = uCamPos + rayDir * t;
           if (sp.x > 0.15 && sp.x < 35.85 && sp.z > 0.20 && sp.z < 19.85 && sp.y > -4.4 && sp.y < 11.7) {
             float visDirect = sampleSunShadow(sp);
-            float portAp = portholeAperture(sp);
+            if(visDirect<=0.) continue;
 
             // Physical indoor aerosol/dust distribution:
             //   - 1986: warm humid pool vapor catching crisp morning shafts near portholes & water
             //   - Ruin: delicate gossamer plaster dust wisps catching golden afternoon shafts (never thick milk!)
             float dustH = 0.78 + 0.40 * clamp(1.0 - (sp.y + 1.0) / 12.0, 0.0, 1.0);
             float airTurb = 0.76 + 0.48 * noise3D(sp * 0.44 + vec3(uTime * 0.02, -uTime * 0.015, 0.0));
-            // Smooth inverse-distance attenuation from porthole entry (vivid near window, fades softly into room!)
-            float zPortDecay = exp(-max(0.0, sp.z - 0.35) * mix(0.11, 0.10, uRuin)) * sstep(0.18, 0.75, sp.z);
-            float camNearFade = sstep(0.65, 2.2, t);
+            float litFrac = visDirect;
 
-            // Direct sun through open portholes & skylight mullions (real 4096 shadow map)
-            // + dappled warm-white sunlight filtering through swaying birch canopy gaps inside porthole panes!
-            float skyVis = visDirect * (1.0 - portAp * 0.45) * 0.62;
-            float portVis = max(visDirect * portAp * 1.18, portAp * mix(0.32, 0.30, uRuin)) * (1.15 * zPortDecay);
-            float litFrac = max(skyVis, portVis) * camNearFade;
-
-            accumSun += litFrac * stepLen * dustH * airTurb;
+            accumSun += litFrac * stepLen * dustH * airTurb * exp(-t * mix(0.014, 0.046, uRuin));
 
             // Sparkling suspended dust motes strictly INSIDE lit volumetric shafts (Ruin!)
             if (uRuin > 0.15 && litFrac > 0.16 && t > 1.2 && t < 26.0) {
@@ -465,9 +430,9 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
 
         // Physical single-scattering radiance: L_in = sunColor * sunIrr * sigma * phase * integral(T * density ds)
         // Strictly WARM WHITE sunlight (INTERVENE.md #36: NEVER tint direct sun shafts green!)
-        float sigma = mix(0.028, 0.048, uRuin);
+        float sigma = mix(0.014, 0.026, uRuin);
         vec3 sunBeamCol = uSunColor;
-        vec3 outVol = sunBeamCol * (accumSun * sigma * pW * uSunIrr)
+        vec3 outVol = uIncidentSun * (accumSun * sigma * pW * 0.16)
                     + sunBeamCol * (accumDust * 0.44 * uRuin);
         gl_FragColor = vec4(outVol, depth);
       }
@@ -490,6 +455,7 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
       uAOOn: { value: 1.0 },
       uShaftsOn: { value: 1.0 },
       uExposure: { value: 1.12 },
+      uReferenceDisplay: { value: false },
       uNear: { value: camera.near },
       uFar: { value: camera.far },
     },
@@ -505,6 +471,7 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
       uniform float uAOOn;
       uniform float uShaftsOn;
       uniform float uExposure;
+      uniform bool uReferenceDisplay;
       uniform float uNear;
       uniform float uFar;
       varying vec2 vUv;
@@ -558,12 +525,12 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
         float occArch = 0.0;
         float occCavity = 0.0;
 
-        // 16 spiral directions across 3 physical world-space scales
-        for (int i = 0; i < 16; i++) {
+        const int directions=${still?16:10};
+        for (int i = 0; i < directions; i++) {
           float fi = float(i);
           float a = ang0 + fi * 2.3999632;
           vec2 dir = vec2(cos(a), sin(a));
-          float frac = sqrt((fi + 0.5) / 16.0);
+          float frac = sqrt((fi + 0.5) / float(directions));
 
           // Scale 1: Tight 0.22m contact shadow (plinths, benches, blocks, frames, column edges)
           vec2 uv1 = uv + dir * clamp(projScale * (0.22 * frac), vec2(texel * 1.5), vec2(0.035));
@@ -605,10 +572,12 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
           }
         }
 
-        float aoC = clamp(1.0 - (occContact / 16.0) * 1.95, 0.42, 1.0);
-        float aoA = clamp(1.0 - (occArch    / 16.0) * 1.75, 0.48, 1.0);
-        float aoB = clamp(1.0 - (occCavity  / 16.0) * 0.95, 0.72, 1.0);
-        return clamp(aoC * aoA * aoB, 0.36, 1.0);
+        float aoC = clamp(1.0 - (occContact / float(directions)) * 1.95, 0.42, 1.0);
+        float aoA = clamp(1.0 - (occArch    / float(directions)) * 1.75, 0.48, 1.0);
+        float aoB = clamp(1.0 - (occCavity  / float(directions)) * 0.95, 0.72, 1.0);
+        // Broad enclosure is already integrated into both baked irradiance maps.
+        float enclosure = mix(aoA * aoB, 1.0, 0.88);
+        return clamp(aoC * enclosure, 0.36, 1.0);
       }
 
       // 5x5 depth-aware Gaussian bilateral upsample of half-res volumetric buffer (glass-smooth velvet shafts!)
@@ -616,15 +585,18 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
         vec2 stepUV = 2.2 / uResolution;
         vec3 sum = vec3(0.0);
         float wSum = 0.0;
-        for (int dy = -2; dy <= 2; dy++) {
-          for (int dx = -2; dx <= 2; dx++) {
+        const int radius=${still?2:1};
+        for (int dy = -radius; dy <= radius; dy++) {
+          for (int dx = -radius; dx <= radius; dx++) {
             float r2 = float(dx * dx + dy * dy);
             if (r2 > 5.5) continue; // 13-tap Gaussian disc
             vec2 suv = uv + vec2(float(dx), float(dy)) * stepUV;
-            vec4 vs = texture2D(tVol, suv);
+            // Do not interpolate foreground and distant fog before depth rejection.
+            ivec2 size = textureSize(tVol, 0);
+            vec4 vs = texelFetch(tVol, clamp(ivec2(suv*vec2(size)),ivec2(0),size-1),0);
             float sz = linearDepth(vs.a);
             float dz = abs(sz - centerLinZ);
-            float w = exp(-dz * 1.5 - r2 * 0.28);
+            float w = exp(-dz / max(0.08,0.035*abs(centerLinZ)) - r2 * 0.28);
             sum += vs.rgb * w;
             wSum += w;
           }
@@ -654,35 +626,48 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
           col *= aoTint;
         }
 
-        if (uShaftsOn > 0.5) {
-          col += bilateralVol(vUv, cz);
+        vec3 air = uShaftsOn > 0.5 ? bilateralVol(vUv,cz) : vec3(0.0);
+
+        // Match gpu_step.save_gt_png before any creative display processing.
+        if (uReferenceDisplay) {
+          vec3 hdr = max(col+air,vec3(0.0))*mix(1.34,1.36,uRuin);
+          gl_FragColor = vec4(pow(acesFilm(hdr),vec3(1.0/2.2)),1.0);
+          return;
         }
 
-        // Subtle highlight bloom ONLY on ultra-bright direct solar glints (>1.85 so blue sky & column edges NEVER halo!)
-        vec2 texel = 1.0 / uResolution;
-        vec3 bloom = vec3(0.0);
-        for (int k = 0; k < 8; k++) {
-          float a = float(k) * 0.785398;
-          vec2 off = vec2(cos(a), sin(a)) * texel * 5.0;
-          vec3 sc = texture2D(tColor, vUv + off).rgb;
-          bloom += max(sc - vec3(1.85), vec3(0.0));
+        // Sample progressively wider footprints of the linear HDR image.
+        // Luma gating keeps a bright reflection's hue intact across scales.
+        float baseLod = max(0.0, log2(uResolution.y / 540.0));
+        vec3 glare = vec3(0.0);
+        for (int k = 0; k < 4; k++) {
+          float level = float(k);
+          vec3 light = textureLod(tColor, vUv, baseLod + 1.25 + level * 1.2).rgb;
+          if(any(isnan(light))||any(isinf(light))) continue;
+          float energy = dot(light, vec3(0.2126, 0.7152, 0.0722));
+          float threshold = mix(1.05, 0.34, level / 3.0);
+          glare += light * smoothstep(threshold, threshold * 2.0, energy)
+                   / (1.0 + 0.24 * energy);
         }
-        col += (bloom / 8.0) * mix(0.14, 0.20, uRuin);
+        col += glare * mix(0.023, 0.043, uRuin);
 
         // Architectural HDR Exposure Compression (preserves deep rich shadows & architectural occlusion without washing crevices!)
         col *= uExposure;
-        float lumPre = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        float shdLift = mix(0.06, 0.09, uRuin) * exp(-lumPre * 7.0);
-        col = col * (1.0 + shdLift) + vec3(0.0012, 0.0014, 0.0013) * mix(0.4, 0.7, uRuin) * exp(-lumPre * 20.0);
+        // Daylight adaptation tapers off in direct highlights.
+        float sceneY = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        col *= mix(mix(vec3(0.84,0.96,1.06), vec3(0.96,1.0,1.0), uRuin),
+                   vec3(1.0), smoothstep(0.11, 0.85, sceneY));
+        // Surface probe calibration and cool ambient grading do not
+        // apply to direct sunlight scattered by suspended particles.
+        col += air * mix(uExposure,1.36,uRuin);
         // Luminance-preserving highlight shoulder compression before ACES so bright sky & sunlit ribs retain detail!
         float lumPost = dot(col, vec3(0.2126, 0.7152, 0.0722));
         if (lumPost > 0.80) {
           float compLum = 0.80 + log(1.0 + (lumPost - 0.80) * 1.48) / 1.48;
-          col *= (compLum / lumPost);
+          col *= mix(compLum / lumPost,1.0,uRuin);
         }
         col = acesFilm(col);
         vec2 vig = (vUv - 0.5) * vec2(1.12, 1.0);
-        col *= 1.0 - dot(vig, vig) * mix(0.08, 0.14, uRuin);
+        col *= 1.0 - dot(vig, vig) * mix(0.08, 0.025, uRuin);
         col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
         gl_FragColor = vec4(col, 1.0);
       }
@@ -690,19 +675,76 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
   });
   postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMat));
 
+  // Separate targets keep the full-resolution depth/mip chain resident
+  // when the camera starts and stops. Resolve in display space after ACES.
+  const movingScene=sceneRT.clone(), movingVol=volRT.clone();
+  movingScene.depthTexture=new THREE.DepthTexture(1,1,THREE.FloatType);
+  const resolved=new THREE.WebGLRenderTarget(1,1,{depthBuffer:false});
+  const resolveScene=new THREE.Scene();
+  resolveScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),new THREE.ShaderMaterial({
+    depthTest:false,depthWrite:false,
+    uniforms:{image:{value:resolved.texture}},
+    vertexShader:postMat.vertexShader,
+    fragmentShader:`
+      uniform sampler2D image;
+      varying vec2 vUv;
+      void main(){
+        vec2 stepUV=1./vec2(textureSize(image,0));
+        vec3 c=texture2D(image,vUv).rgb;
+        vec3 a=texture2D(image,vUv+vec2(stepUV.x,0.)).rgb;
+        vec3 b=texture2D(image,vUv-vec2(stepUV.x,0.)).rgb;
+        vec3 d=texture2D(image,vUv+vec2(0.,stepUV.y)).rgb;
+        vec3 e=texture2D(image,vUv-vec2(0.,stepUV.y)).rgb;
+        vec3 low=min(min(a,b),min(d,e)),high=max(max(a,b),max(d,e));
+        vec3 sharpen=(c-(a+b+d+e)*.25)*.48;
+        gl_FragColor=vec4(clamp(c+sharpen,min(c,low),max(c,high)),1.);
+      }`
+  })));
   return {
     postMat,
     resize(w, h) {
       sceneRT.setSize(w, h);
       volRT.setSize(Math.max(1, Math.floor(w / 2)), Math.max(1, Math.floor(h / 2)));
       postMat.uniforms.uResolution.value.set(w, h);
+      const scale=Math.min(1,Math.max(.68,Math.sqrt(500000/(w*h))));
+      const mw=Math.max(1,Math.round(w*scale)),mh=Math.max(1,Math.round(h*scale));
+      movingScene.setSize(mw,mh);
+      movingVol.setSize(Math.max(1,mw>>1),Math.max(1,mh>>1));
+      resolved.setSize(mw,mh);
     },
-    render(ruinBlend, effects, waterSys) {
+    // VR / ?xrpreview path: one pass straight to the output framebuffer (the XR eye
+    // buffers when presenting). Offscreen water passes run with XR disabled so they
+    // keep their own cameras; the eye pass is tone-mapped inside each material.
+    renderDirect(ruinBlend, effects, waterSys) {
+      const xr = renderer.xr;
+      const presenting = xr.enabled && xr.isPresenting;
+      const prevRT = renderer.getRenderTarget();
+      let viewCam = camera;
+      if (presenting) {
+        xr.updateCamera(camera);
+        viewCam = xr.getCamera();
+        xr.enabled = false;
+      }
+      waterSys.update(renderer, scene, viewCam, ruinBlend, effects.reflection);
+      if (presenting) xr.enabled = true;
+      renderer.setRenderTarget(prevRT);
+      renderer.toneMappingExposure =
+        SPEC.lighting.inuse.exposure * (1 - ruinBlend) + SPEC.lighting.ruin.exposure * ruinBlend;
+      renderer.render(scene, camera);
+    },
+    render(ruinBlend, effects, waterSys, moving=false) {
+      const reduced=moving && !still && movingScene.width<sceneRT.width;
+      const hdr=reduced?movingScene:sceneRT,vol=reduced?movingVol:volRT;
+      volMat.uniforms.tDepth.value=hdr.depthTexture;
+      postMat.uniforms.tColor.value=hdr.texture;
+      postMat.uniforms.tDepth.value=hdr.depthTexture;
+      postMat.uniforms.tVol.value=vol.texture;
+      postMat.uniforms.uResolution.value.set(hdr.width,hdr.height);
       // 1. Update planar reflections (saves/restores exact visible flags!)
       waterSys.update(renderer, scene, camera, ruinBlend, effects.reflection);
 
       // 2. Render full HDR scene + hardware depth + fresh 4096 sun shadow map
-      renderer.setRenderTarget(sceneRT);
+      renderer.setRenderTarget(hdr);
       renderer.clear();
       renderer.render(scene, camera);
 
@@ -716,24 +758,27 @@ export function createPostPipeline(THREE, renderer, scene, camera, lightRig) {
       volMat.uniforms.uCamPos.value.copy(camera.position);
       volMat.uniforms.uSunTo.value.copy(lightRig.curSunTo);
       volMat.uniforms.uSunColor.value.set(lightRig.sun.color.r, lightRig.sun.color.g, lightRig.sun.color.b);
-      volMat.uniforms.uSunIrr.value =
-        (SPEC.lighting.inuse.sunIntensity * (1 - ruinBlend) + SPEC.lighting.ruin.sunIntensity * ruinBlend) * 0.16;
       volMat.uniforms.uShaftsOn.value = effects.shafts ? 1.0 : 0.0;
 
-      renderer.setRenderTarget(volRT);
+      renderer.setRenderTarget(vol);
       renderer.render(volScene, postCam);
 
       // 4. Final full-res composite: 3D Geometric GTAO + Bilateral Volumetric Upsample + Bloom + ACES
       postMat.uniforms.uInvProj.value.copy(camera.projectionMatrixInverse);
       postMat.uniforms.uAOOn.value = effects.ao ? 1.0 : 0.0;
       postMat.uniforms.uShaftsOn.value = effects.shafts ? 1.0 : 0.0;
+      postMat.uniforms.uReferenceDisplay.value = !!effects.referenceDisplay;
       postMat.uniforms.uExposure.value =
         SPEC.lighting.inuse.exposure * (1 - ruinBlend) + SPEC.lighting.ruin.exposure * ruinBlend;
       postMat.uniforms.uNear.value = camera.near;
       postMat.uniforms.uFar.value = camera.far;
 
-      renderer.setRenderTarget(null);
+      renderer.setRenderTarget(reduced?resolved:null);
       renderer.render(postScene, postCam);
+      if(reduced){
+        renderer.setRenderTarget(null);
+        renderer.render(resolveScene,postCam);
+      }
     },
   };
 }

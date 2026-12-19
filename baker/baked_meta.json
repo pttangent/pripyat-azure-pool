@@ -1,18 +1,11 @@
 {
-  "job_id": "787d112a",
+  "job_id": "5e651ad9",
   "scales": {
-    "inuseSky": 10.3578,
-    "inuseBounce": 3.7178,
-    "ruinSky": 5.6959,
-    "ruinBounce": 1.5394
+    "inuseSky": 19.524330139160156,
+    "inuseBounce": 6.24367094039917,
+    "ruinSky": 10.750596046447754,
+    "ruinBounce": 4.0166192054748535
   },
-  "kb": {
-    "inuseSky": 39.1,
-    "inuseBounce": 70.2,
-    "ruinSky": 32.8,
-    "ruinBounce": 54.5
-  },
-  "total_kb": 196.6,
   "timing": {
     "lm_spp": 768,
     "lm_bounces": 5,
@@ -22,16 +15,16 @@
     "gt_BC_res": "960x540",
     "gt_BC_spp": 160,
     "inuse": {
-      "gt_A_s": 7.202,
-      "gt_B_s": 4.725,
-      "gt_C_s": 3.886,
-      "lm_bake_s": 24.552
+      "gt_A_s": 7.434,
+      "gt_B_s": 4.412,
+      "gt_C_s": 3.693,
+      "lm_bake_s": 19.51
     },
     "ruin": {
-      "gt_A_s": 7.307,
-      "gt_B_s": 4.389,
-      "gt_C_s": 4.46,
-      "lm_bake_s": 23.509
+      "gt_A_s": 5.509,
+      "gt_B_s": 4.35,
+      "gt_C_s": 2.752,
+      "lm_bake_s": 16.45
     }
   }
 }
